@@ -39,6 +39,9 @@ class DefaultConfig:
     velocity_set = None
     default_backend = None
     enable_backward = None
+    # Carbon runtime handle, populated when ``default_backend == ComputeBackend.NEON``.
+    # (The public enum name stays NEON; the implementation underneath is Carbon.)
+    carbon_gate = None
 
 
 _ENABLE_BACKWARD_ENV = "XLB_WARP_ENABLE_BACKWARD"
@@ -123,22 +126,21 @@ def init(velocity_set, default_backend, default_precision_policy, enable_backwar
         DefaultConfig.enable_backward = _resolve_enable_backward(enable_backward)
         _warp_init_and_select_cuda_device(DefaultConfig.enable_backward)
     elif default_backend == ComputeBackend.NEON:
+        # NEON is the public name; Carbon is the implementation underneath.
         import warp as wp
-        import neon
-
-        # wp.config.mode = "release"
-        # wp.config.llvm_cuda = False
-        # wp.config.verbose = True
-        # wp.verbose_warnings = True
+        import carbon
 
         DefaultConfig.enable_backward = _resolve_enable_backward(enable_backward)
         _warp_init_and_select_cuda_device(DefaultConfig.enable_backward)
 
-        # It's a good idea to always clear the kernel cache when developing new native or codegen features
-        wp.clear_kernel_cache()
+        # Optional cache flush for native/codegen development. Leaving the cache
+        # intact is required for warm-startup measurements on the public Warp API.
+        if os.environ.get("XLB_CLEAR_KERNEL_CACHE", "").strip().lower() in _TRUTHY:
+            wp.clear_kernel_cache()
 
         # !!! DO THIS BEFORE DEFINING/USING ANY KERNELS WITH CUSTOM TYPES
-        neon.init()
+        DefaultConfig.carbon_gate = carbon.init(enable_warp=True)
+        carbon.install_neon_aliases()
 
     elif default_backend == ComputeBackend.JAX:
         check_backend_support()
