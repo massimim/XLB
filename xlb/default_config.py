@@ -140,7 +140,6 @@ def init(velocity_set, default_backend, default_precision_policy, enable_backwar
 
         # !!! DO THIS BEFORE DEFINING/USING ANY KERNELS WITH CUSTOM TYPES
         DefaultConfig.carbon_gate = carbon.init(enable_warp=True)
-        carbon.install_neon_aliases()
 
     elif default_backend == ComputeBackend.JAX:
         check_backend_support()

@@ -30,43 +30,39 @@ class MultiresMeshMaskerRay(MeshMaskerRay):
             raise NotImplementedError(f"Operator {self.__class__.__name__} not supported in {self.compute_backend} backend.")
 
     def _construct_neon(self):
-        import neon
+        import carbon
 
         # Use the warp functional for the NEON backend
         functional, _ = self._construct_warp()
 
-        @neon.Container.factory(name="MeshMaskerRay")
+        @carbon.kernel(name="MeshMaskerRay")
         def container(
+            loader: carbon.Loader,
             mesh_id: Any,
             id_number: Any,
             distances: Any,
             bc_mask: Any,
             missing_mask: Any,
             needs_mesh_distance: Any,
-            level: Any,
+            level: int,
         ):
-            def ray_launcher(loader: neon.Loader):
-                loader.set_mres_grid(bc_mask.get_grid(), level)
-                distances_pn = loader.get_mres_write_handle(distances)
-                bc_mask_pn = loader.get_mres_write_handle(bc_mask)
-                missing_mask_pn = loader.get_mres_write_handle(missing_mask)
+            loader.set_grid(bc_mask.get_grid(), level=level)
+            distances_pn = loader.read_write(distances)
+            bc_mask_pn = loader.read_write(bc_mask)
+            missing_mask_pn = loader.read_write(missing_mask)
 
-                @wp.func
-                def ray_kernel(index: Any):
-                    # apply the functional
-                    functional(
-                        index,
-                        mesh_id,
-                        id_number,
-                        distances_pn,
-                        bc_mask_pn,
-                        missing_mask_pn,
-                        needs_mesh_distance,
-                    )
-
-                loader.declare_kernel(ray_kernel)
-
-            return ray_launcher
+            @loader.compute
+            def ray_kernel(index: Any):
+                # apply the functional
+                functional(
+                    index,
+                    mesh_id,
+                    id_number,
+                    distances_pn,
+                    bc_mask_pn,
+                    missing_mask_pn,
+                    needs_mesh_distance,
+                )
 
         return functional, container
 
@@ -79,14 +75,11 @@ class MultiresMeshMaskerRay(MeshMaskerRay):
         missing_mask,
         stream=0,
     ):
-        import neon
-
         # Prepare inputs
         mesh_id, bc_id = self._prepare_kernel_inputs(bc, bc_mask)
 
         grid = bc_mask.get_grid()
         for level in range(grid.num_levels):
-            # Launch the neon container
-            c = self.neon_container(mesh_id, bc_id, distances, bc_mask, missing_mask, wp.static(bc.needs_mesh_distance), level)
-            c.run(stream, container_runtime=neon.Container.ContainerRuntime.neon)
+            with self.neon_container(mesh_id, bc_id, distances, bc_mask, missing_mask, wp.static(bc.needs_mesh_distance), level) as c:
+                c.run(stream)
         return distances, bc_mask, missing_mask

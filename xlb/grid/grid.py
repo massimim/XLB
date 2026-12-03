@@ -64,9 +64,8 @@ def multires_grid_factory(
     velocity_set=None,
     sparsity_pattern_list: List[np.ndarray] = None,
     sparsity_pattern_origins=None,
+    backend_config=None,
 ):
-    import neon
-
     """Create a multi-resolution grid (Neon backend only).
 
     Parameters
@@ -79,8 +78,10 @@ def multires_grid_factory(
         Lattice velocity set.
     sparsity_pattern_list : list of np.ndarray
         Active-voxel masks, one per level (finest first).
-    sparsity_pattern_origins : list of neon.Index_3d
-        Origin of each level's pattern in finest-level coordinates.
+    sparsity_pattern_origins : list of carbon.Index_3d or (x, y, z)
+        Origin of each level's pattern, in that level's coordinates.
+    backend_config : dict, optional
+        ``{"device_list": [...]}``; defaults to ``[0]``.
 
     Returns
     -------
@@ -93,7 +94,11 @@ def multires_grid_factory(
         from xlb.grid.multires_grid import NeonMultiresGrid
 
         return NeonMultiresGrid(
-            shape=shape, velocity_set=velocity_set, sparsity_pattern_list=sparsity_pattern_list, sparsity_pattern_origins=sparsity_pattern_origins
+            shape=shape,
+            velocity_set=velocity_set,
+            sparsity_pattern_list=sparsity_pattern_list,
+            sparsity_pattern_origins=sparsity_pattern_origins,
+            backend_config=backend_config,
         )
     else:
         raise ValueError(f"Compute backend {compute_backend} is not supported for multires grid")

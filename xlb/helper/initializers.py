@@ -226,23 +226,15 @@ class CustomInitializer(Operator):
         functional, _ = self._construct_warp()
 
         @carbon.kernel(name="CustomInitializer")
-        def container(
-            bc_mask: Any,
-            f_field: Any,
-        ):
-            def launcher(loader: carbon.Loader):
-                loader.set_grid(f_field.get_grid())
-                f_field_pn = loader.get_write_handle(f_field)
-                bc_mask_pn = loader.get_read_handle(bc_mask)
+        def container(loader: carbon.Loader, bc_mask: Any, f_field: Any):
+            loader.set_grid(f_field.get_grid())
+            f_field_pn = loader.write(f_field)
+            bc_mask_pn = loader.read(bc_mask)
 
-                @wp.func
-                def kernel(index: Any):
-                    # apply the functional
-                    functional(index, bc_mask_pn, f_field_pn)
-
-                loader.declare_kernel(kernel)
-
-            return launcher
+            @loader.compute
+            def kernel(index: Any):
+                # apply the functional
+                functional(index, bc_mask_pn, f_field_pn)
 
         return _, container
 
@@ -274,40 +266,28 @@ class CustomMultiresInitializer(CustomInitializer):
         super().__init__(constant_velocity_vector, constant_density, bc_id, initialization_operator, velocity_set, precision_policy, compute_backend)
 
     def _construct_neon(self):
-        import neon
+        import carbon
 
-        # Use the warp functional for the NEON backend
+        # Use the warp functional for the Carbon backend
         functional, _ = self._construct_warp()
 
-        @neon.Container.factory(name="CustomMultiresInitializer")
-        def container(
-            bc_mask: Any,
-            f_field: Any,
-            level: Any,
-        ):
-            def launcher(loader: neon.Loader):
-                loader.set_mres_grid(f_field.get_grid(), level)
-                f_field_pn = loader.get_mres_write_handle(f_field)
-                bc_mask_pn = loader.get_mres_read_handle(bc_mask)
+        @carbon.kernel(name="CustomMultiresInitializer")
+        def container(loader: carbon.Loader, bc_mask: Any, f_field: Any, level: int):
+            loader.set_grid(f_field.get_grid(), level=level)
+            f_field_pn = loader.write(f_field)
+            bc_mask_pn = loader.read(bc_mask)
 
-                @wp.func
-                def kernel(index: Any):
-                    # apply the functional
-                    functional(index, bc_mask_pn, f_field_pn)
-
-                loader.declare_kernel(kernel)
-
-            return launcher
+            @loader.compute
+            def kernel(index: Any):
+                # apply the functional
+                functional(index, bc_mask_pn, f_field_pn)
 
         return _, container
 
     @Operator.register_backend(ComputeBackend.NEON)
     def neon_implementation(self, bc_mask, f_field, stream=0):
-        import neon
-
         grid = bc_mask.get_grid()
         for level in range(grid.num_levels):
-            # Launch the neon container
-            c = self.neon_container(bc_mask, f_field, level)
-            c.run(stream, container_runtime=neon.Container.ContainerRuntime.neon)
+            with self.neon_container(bc_mask, f_field, level) as c:
+                c.run(stream)
         return f_field

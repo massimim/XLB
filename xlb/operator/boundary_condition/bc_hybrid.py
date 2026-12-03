@@ -216,12 +216,12 @@ class HybridBC(BoundaryCondition):
         Get the profile functional for this BC.
         TODO@Hesam:
         Right now, we can impose a profile on a boundary which requires mesh-distance only if that boundary lives on the finest level.
-        In order to extract "level" from the "neon_field_hdl" we can use the function wp.neon_level(neon_field_hdl). This will allow us
+        In order to extract "level" from the "neon_field_hdl" we can pass the kernel's level in. This will allow us
         to do the following and get rid of the above limitation.
-               cIdx = wp.neon_global_idx(field_neon_hdl, index)
-               gx = wp.neon_get_x(cIdx) // 2 ** level
-               gy = wp.neon_get_y(cIdx) // 2 ** level
-               gz = wp.neon_get_z(cIdx) // 2 ** level
+               cIdx = field_neon_hdl.global_idx(index)
+               gx = carbon.ops.get_x(cIdx) // 2 ** level
+               gy = carbon.ops.get_y(cIdx) // 2 ** level
+               gz = carbon.ops.get_z(cIdx) // 2 ** level
         """
 
         @wp.func

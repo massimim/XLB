@@ -19,7 +19,7 @@ import argparse
 import time
 import warp as wp
 import numpy as np
-import neon
+import carbon
 
 from xlb.compute_backend import ComputeBackend
 from xlb.precision_policy import PrecisionPolicy
@@ -66,7 +66,7 @@ Valid values:
     parser.add_argument("--velocity_set", type=str, default="D3Q19", help="Lattice type: D3Q19 or D3Q27 (default: D3Q19)")
     parser.add_argument("--collision_model", type=str, default="BGK", help="Collision model: BGK or KBC (default: BGK)")
 
-    parser.add_argument("--report", action="store_true", help="Generate a neon report file (default: disabled)")
+    parser.add_argument("--report", action="store_true", help="Generate a JSON report file (default: disabled)")
     parser.add_argument("--export_final_velocity", action="store_true", help="Export the final velocity field to a vti file (default: disabled)")
 
     try:
@@ -196,11 +196,11 @@ def ldc_multires_setup(grid_shape, velocity_set, num_levels):
             zIn = idx.z >= peel_level and idx.z <= dim.z - 1 - peel_level
             return xIn and yIn and zIn
 
-    dim = neon.Index_3d(grid_shape[0], grid_shape[1], grid_shape[2])
+    dim = carbon.Index_3d(grid_shape[0], grid_shape[1], grid_shape[2])
 
     def get_peeled_np(level, width):
         divider = 2**level
-        m = neon.Index_3d(dim.x // divider, dim.y // divider, dim.z // divider)
+        m = carbon.Index_3d(dim.x // divider, dim.y // divider, dim.z // divider)
         if level == 0:
             m = dim
 
@@ -210,7 +210,7 @@ def ldc_multires_setup(grid_shape, velocity_set, num_levels):
         for i in range(m.x):
             for j in range(m.y):
                 for k in range(m.z):
-                    idx = neon.Index_3d(i, j, k)
+                    idx = carbon.Index_3d(i, j, k)
                     val = 0
                     if peel(m, idx, width, True):
                         val = 1
@@ -224,7 +224,7 @@ def ldc_multires_setup(grid_shape, velocity_set, num_levels):
             levels.append(l)
         lastLevel = num_levels - 1
         divider = 2**lastLevel
-        m = neon.Index_3d(dim.x // divider + 1, dim.y // divider + 1, dim.z // divider + 1)
+        m = carbon.Index_3d(dim.x // divider + 1, dim.y // divider + 1, dim.z // divider + 1)
         lastLevel = np.ones((m.x, m.y, m.z), dtype=int)
         lastLevel = np.ascontiguousarray(lastLevel, dtype=np.int32)
         levels.append(lastLevel)
@@ -236,7 +236,7 @@ def ldc_multires_setup(grid_shape, velocity_set, num_levels):
         grid_shape,
         velocity_set=velocity_set,
         sparsity_pattern_list=levels,
-        sparsity_pattern_origins=[neon.Index_3d(0, 0, 0)] * len(levels),
+        sparsity_pattern_origins=[carbon.Index_3d(0, 0, 0)] * len(levels),
     )
 
     box = grid.bounding_box_indices()
@@ -347,31 +347,27 @@ def calculate_mlups(cube_edge, num_steps, elapsed_time, num_levels):
 
 
 def generate_report(args, stats, mlups_stats):
-    """Generate a neon report file with simulation parameters and results"""
-    import neon
+    """Write the simulation parameters and results to a JSON report file."""
+    import json
     import sys
 
-    report = neon.Report("LBM MLUPS Multiresolution LDC")
-
-    # Save the full command line
-    command_line = " ".join(sys.argv)
-    report.add_member("command_line", command_line)
-
-    report.add_member("velocity_set", args.velocity_set)
-    report.add_member("compute_backend", args.compute_backend)
-    report.add_member("precision_policy", args.precision)
-    report.add_member("collision_model", args.collision_model)
-    report.add_member("grid_size", args.cube_edge)
-    report.add_member("num_steps", args.num_steps)
-    report.add_member("num_levels", stats["num_levels"])
-    report.add_member("finer_steps", mlups_stats["finer_steps"])
-
-    # Performance metrics
-    report.add_member("elapsed_time", stats["time"])
-    report.add_member("emlups", mlups_stats["EMLUPS"])
-
-    report_name = f"mlups_3d_multires_size_{args.cube_edge}_levels_{stats['num_levels']}"
-    report.write(report_name, True)
+    report = {
+        "name": "LBM MLUPS Multiresolution LDC",
+        "command_line": " ".join(sys.argv),
+        "velocity_set": args.velocity_set,
+        "compute_backend": args.compute_backend,
+        "precision_policy": args.precision,
+        "collision_model": args.collision_model,
+        "grid_size": args.cube_edge,
+        "num_steps": args.num_steps,
+        "num_levels": stats["num_levels"],
+        "finer_steps": mlups_stats["finer_steps"],
+        "elapsed_time": stats["time"],
+        "emlups": mlups_stats["EMLUPS"],
+    }
+    report_name = f"mlups_3d_multires_size_{args.cube_edge}_levels_{stats['num_levels']}.json"
+    with open(report_name, "w", encoding="utf-8") as fh:
+        json.dump(report, fh, indent=2)
     print("Report generated successfully.")
 
 

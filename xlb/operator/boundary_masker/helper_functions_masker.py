@@ -28,13 +28,20 @@ class HelperFunctionsMasker(object):
         _d = self.velocity_set.d
         _c = self.velocity_set.c
 
+        # carbon.ops for the Neon (Carbon) helpers; None keeps WARP runs free of a Carbon import.
+        cops = None
+        if self.compute_backend == ComputeBackend.NEON:
+            import carbon
+
+            cops = carbon.ops
+
         @wp.func
         def neon_index_to_warp(neon_field_hdl: Any, index: Any):
             # Unpack the global index in Neon at the finest level and convert it to a warp vector
-            cIdx = wp.neon_global_idx(neon_field_hdl, index)
-            gx = wp.neon_get_x(cIdx)
-            gy = wp.neon_get_y(cIdx)
-            gz = wp.neon_get_z(cIdx)
+            cIdx = neon_field_hdl.global_idx(index)
+            gx = cops.get_x(cIdx)
+            gy = cops.get_y(cIdx)
+            gz = cops.get_z(cIdx)
 
             # XLB is flattening the z dimension in 3D, while neon uses the y dimension
             if _d == 2:
@@ -95,7 +102,7 @@ class HelperFunctionsMasker(object):
             # Convert the index to warp
             index_wp = neon_index_to_warp(field, index)
             pull_index_wp, _ = get_pull_index_warp(field, lattice_dir, index_wp, level)
-            offset = wp.neon_ngh_idx(wp.int8(-_c[0, lattice_dir]), wp.int8(-_c[1, lattice_dir]), wp.int8(-_c[2, lattice_dir]))
+            offset = cops.ngh_idx(wp.int8(-_c[0, lattice_dir]), wp.int8(-_c[1, lattice_dir]), wp.int8(-_c[2, lattice_dir]))
             return pull_index_wp, offset
 
         @wp.func

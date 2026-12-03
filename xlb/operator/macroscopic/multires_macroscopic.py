@@ -28,7 +28,7 @@ class MultiresMacroscopic(Macroscopic):
             raise NotImplementedError(f"Operator {self.__class__.__name__} not supported in {self.compute_backend} backend.")
 
     def _construct_neon(self):
-        import neon
+        import carbon
 
         # Redefine the zero and first moment operators for the neon backend
         # This is because the neon backend relies on the warp functionals for its operations.
@@ -37,46 +37,34 @@ class MultiresMacroscopic(Macroscopic):
         _f_vec = wp.types.vector(length=self.velocity_set.q, dtype=self.compute_dtype)
         functional, _ = self._construct_warp()
 
-        @neon.Container.factory("macroscopic")
-        def container(
-            level: int,
-            f_field: Any,
-            bc_mask: Any,
-            rho_field: Any,
-            u_fild: Any,
-        ):
-            _d = self.velocity_set.d
+        _d = self.velocity_set.d
 
-            def macroscopic_ll(loader: neon.Loader):
-                loader.set_mres_grid(f_field.get_grid(), level)
+        @carbon.kernel(name="macroscopic")
+        def container(loader: carbon.Loader, level: int, f_field: Any, bc_mask: Any, rho_field: Any, u_fild: Any):
+            loader.set_grid(f_field.get_grid(), level=level)
+            rho = loader.write(rho_field)
+            u = loader.write(u_fild)
+            f = loader.read(f_field)
+            bc_mask_pn = loader.read(bc_mask)
 
-                rho = loader.get_mres_write_handle(rho_field)
-                u = loader.get_mres_write_handle(u_fild)
-                f = loader.get_mres_read_handle(f_field)
-                bc_mask_pn = loader.get_mres_read_handle(bc_mask)
+            @loader.compute
+            def macroscopic_cl(gIdx: Any):
+                _f = _f_vec()
+                _boundary_id = bc_mask_pn.read(gIdx, 0)
 
-                @wp.func
-                def macroscopic_cl(gIdx: Any):
-                    _f = _f_vec()
-                    _boundary_id = wp.neon_read(bc_mask_pn, gIdx, 0)
+                for l in range(self.velocity_set.q):
+                    _f[l] = self.compute_dtype(f.read(gIdx, l))
 
-                    for l in range(self.velocity_set.q):
-                        _f[l] = self.compute_dtype(wp.neon_read(f, gIdx, l))
+                _rho, _u = functional(_f)
 
-                    _rho, _u = functional(_f)
-
-                    if _boundary_id == wp.uint8(BC_SOLID) or wp.neon_has_child(f, gIdx):
-                        _rho = self.compute_dtype(0.0)
-                        for d in range(_d):
-                            _u[d] = self.compute_dtype(0.0)
-
-                    wp.neon_write(rho, gIdx, 0, self.store_dtype(_rho))
+                if _boundary_id == wp.uint8(BC_SOLID) or f.has_child(gIdx):
+                    _rho = self.compute_dtype(0.0)
                     for d in range(_d):
-                        wp.neon_write(u, gIdx, d, self.store_dtype(_u[d]))
+                        _u[d] = self.compute_dtype(0.0)
 
-                loader.declare_kernel(macroscopic_cl)
-
-            return macroscopic_ll
+                rho.write(gIdx, 0, self.store_dtype(_rho))
+                for d in range(_d):
+                    u.write(gIdx, d, self.store_dtype(_u[d]))
 
         return functional, container
 
@@ -84,6 +72,6 @@ class MultiresMacroscopic(Macroscopic):
     def neon_implementation(self, f, bc_mask, rho, u, streamId=0):
         grid = f.get_grid()
         for level in range(grid.num_levels):
-            c = self.neon_container(level, f, bc_mask, rho, u)
-            c.run(streamId)
+            with self.neon_container(level, f, bc_mask, rho, u) as c:
+                c.run(streamId)
         return rho, u

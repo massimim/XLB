@@ -221,7 +221,7 @@ class Operator:
         """Build backend-specific ``read_field`` / ``write_field`` helpers.
 
         For the Warp backend these are direct 4-D array accesses.  For the
-        Neon backend they wrap ``wp.neon_read`` / ``wp.neon_write``.
+        Neon backend they call the Carbon partition ``read`` / ``write`` methods.
 
         Returns
         -------
@@ -258,7 +258,7 @@ class Operator:
                 direction: Any,
             ):
                 # This function reads a field value at a given index and direction.
-                return wp.neon_read(field, index, direction)
+                return field.read(index, direction)
 
             @wp.func
             def write_field(
@@ -268,7 +268,7 @@ class Operator:
                 value: Any,
             ):
                 # This function writes a value to a field at a given index and direction.
-                wp.neon_write(field, index, direction, value)
+                field.write(index, direction, value)
 
         else:
             raise ValueError(f"Unsupported compute backend: {self.compute_backend}")
@@ -305,7 +305,7 @@ class Operator:
                 # This function reads a field value at a given neighboring index and direction.
                 unused_is_valid = wp.bool(False)
                 # dtype = neon_get_type(field)  # This is a placeholder to ensure the dtype is set correctly
-                return wp.neon_read_ngh(field, index, offset, direction, wp.uint8(0.0), unused_is_valid)
+                return field.read_ngh(index, offset, direction, wp.uint8(0.0), unused_is_valid)
 
         else:
             raise ValueError(f"Unsupported compute backend: {self.compute_backend}")

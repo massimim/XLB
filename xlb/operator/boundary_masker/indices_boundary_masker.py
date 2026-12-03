@@ -357,7 +357,7 @@ class IndicesBoundaryMasker(Operator):
             ndevice = 1 if grid is None else grid.bk.get_num_devices()
 
             if ndevice == 1:
-                return _to_wp_arrays(indices, id_numbers, is_interior)
+                arrays = _to_wp_arrays(indices, id_numbers, is_interior, device=None if grid is None else grid.bk.get_device_name(0))
             else:
                 # For multi-device, we need to split the indices across devices
                 wp_bc_indices = []
@@ -368,7 +368,10 @@ class IndicesBoundaryMasker(Operator):
                     wp_bc_indices.append(wp.array(indices, dtype=wp.int32, device=device_name))
                     wp_id_numbers.append(wp.array(id_numbers, dtype=wp.uint8, device=device_name))
                     wp_is_interior.append(wp.array(is_interior, dtype=wp.uint8, device=device_name))
-                return wp_bc_indices, wp_id_numbers, wp_is_interior
+                arrays = (wp_bc_indices, wp_id_numbers, wp_is_interior)
+            # Carbon containers run on their own streams, unordered with Warp's copy stream.
+            wp.synchronize()
+            return arrays
         else:
             return _to_wp_arrays(indices, id_numbers, is_interior)
 
@@ -417,11 +420,6 @@ class IndicesBoundaryMasker(Operator):
 
     def _construct_neon(self):
         # NEON is the public backend name; Carbon is the implementation underneath.
-        # NOTE: the loading-lambda bodies below still use Neon-only multi-device APIs
-        # (grid.backend / get_num_devices / loader.get_device_id); they are exercised
-        # only when a boundary condition is present. The single-res no-BC path builds
-        # this masker but never invokes it, so construction just needs the carbon.kernel
-        # factories. Full masker port lands with the boundary-condition workstream.
         import carbon
 
         # Use the warp functional for the NEON backend
@@ -430,99 +428,65 @@ class IndicesBoundaryMasker(Operator):
         functional_interior_bc_mask = functional_dict.get("functional_interior_bc_mask")
         functional_interior_missing_mask = functional_dict.get("functional_interior_missing_mask")
 
+        # Index arrays arrive as one wp.array per GPU on multi-GPU runs and as a single array
+        # otherwise (see _prepare_kernel_inputs); loader.array accepts both.
         @carbon.kernel(name="IndicesBoundaryMasker_DomainBounds")
-        def container_domain_bounds(
-            wp_bc_indices_,
-            wp_id_numbers_,
-            wp_is_interior_,
-            bc_mask,
-            missing_mask,
-            grid_shape,
-        ):
-            def domain_bounds_launcher(loader: carbon.Loader):
-                loader.set_grid(bc_mask.get_grid())
-                bc_mask_pn = loader.get_write_handle(bc_mask)
-                missing_mask_pn = loader.get_write_handle(missing_mask)
-                grid = bc_mask.get_grid()
-                bk = grid.backend
-                if bk.get_num_devices() == 1:
-                    # If there is only one device, we can use the warp arrays directly
-                    wp_bc_indices = wp_bc_indices_
-                    wp_id_numbers = wp_id_numbers_
-                    wp_is_interior = wp_is_interior_
-                else:
-                    device_id = loader.get_device_id()
-                    wp_bc_indices = wp_bc_indices_[device_id]
-                    wp_id_numbers = wp_id_numbers_[device_id]
-                    wp_is_interior = wp_is_interior_[device_id]
+        def container_domain_bounds(loader: carbon.Loader, wp_bc_indices, wp_id_numbers, wp_is_interior, bc_mask, missing_mask, grid_shape):
+            loader.set_grid(bc_mask.get_grid())
+            bc_mask_pn = loader.read_write(bc_mask)
+            missing_mask_pn = loader.read_write(missing_mask)
+            bc_indices = loader.array(wp_bc_indices)
+            id_numbers = loader.array(wp_id_numbers)
+            is_interior = loader.array(wp_is_interior)
 
-                @wp.func
-                def domain_bounds_kernel(index: Any):
-                    # apply the functional
-                    functional_domain_bounds(
-                        index,
-                        wp_bc_indices,
-                        wp_id_numbers,
-                        wp_is_interior,
-                        bc_mask_pn,
-                        missing_mask_pn,
-                        grid_shape,
-                    )
-
-                loader.declare_kernel(domain_bounds_kernel)
-
-            return domain_bounds_launcher
+            @loader.compute
+            def domain_bounds_kernel(index: Any):
+                # apply the functional
+                functional_domain_bounds(
+                    index,
+                    bc_indices,
+                    id_numbers,
+                    is_interior,
+                    bc_mask_pn,
+                    missing_mask_pn,
+                    grid_shape,
+                )
 
         @carbon.kernel(name="IndicesBoundaryMasker_InteriorBcMask")
-        def container_interior_bc_mask(
-            wp_bc_indices,
-            wp_id_numbers,
-            bc_mask,
-        ):
-            def interior_bc_mask_launcher(loader: carbon.Loader):
-                loader.set_grid(bc_mask.get_grid())
-                bc_mask_pn = loader.get_write_handle(bc_mask)
+        def container_interior_bc_mask(loader: carbon.Loader, wp_bc_indices, wp_id_numbers, bc_mask):
+            loader.set_grid(bc_mask.get_grid())
+            bc_mask_pn = loader.read_write(bc_mask)
+            bc_indices = loader.array(wp_bc_indices)
+            id_numbers = loader.array(wp_id_numbers)
 
-                @wp.func
-                def interior_bc_mask_kernel(index: Any):
-                    # apply the functional
-                    functional_interior_bc_mask(
-                        index,
-                        wp_bc_indices,
-                        wp_id_numbers,
-                        bc_mask_pn,
-                    )
-
-                loader.declare_kernel(interior_bc_mask_kernel)
-
-            return interior_bc_mask_launcher
+            @loader.compute
+            def interior_bc_mask_kernel(index: Any):
+                # apply the functional
+                functional_interior_bc_mask(
+                    index,
+                    bc_indices,
+                    id_numbers,
+                    bc_mask_pn,
+                )
 
         @carbon.kernel(name="IndicesBoundaryMasker_InteriorMissingMask")
-        def container_interior_missing_mask(
-            wp_bc_indices,
-            bc_mask,
-            missing_mask,
-            grid_shape,
-        ):
-            def interior_bc_mask_launcher(loader: carbon.Loader):
-                loader.set_grid(bc_mask.get_grid())
-                bc_mask_pn = loader.get_write_handle(bc_mask)
-                missing_mask_pn = loader.get_write_handle(missing_mask)
+        def container_interior_missing_mask(loader: carbon.Loader, wp_bc_indices, bc_mask, missing_mask, grid_shape):
+            loader.set_grid(bc_mask.get_grid())
+            # Neighbour bc_mask reads: the skeleton inserts the halo update.
+            bc_mask_pn = loader.read_stencil(bc_mask)
+            missing_mask_pn = loader.read_write(missing_mask)
+            bc_indices = loader.array(wp_bc_indices)
 
-                @wp.func
-                def interior_missing_mask_kernel(index: Any):
-                    # apply the functional
-                    functional_interior_missing_mask(
-                        index,
-                        wp_bc_indices,
-                        bc_mask_pn,
-                        missing_mask_pn,
-                        grid_shape,
-                    )
-
-                loader.declare_kernel(interior_missing_mask_kernel)
-
-            return interior_bc_mask_launcher
+            @loader.compute
+            def interior_missing_mask_kernel(index: Any):
+                # apply the functional
+                functional_interior_missing_mask(
+                    index,
+                    bc_indices,
+                    bc_mask_pn,
+                    missing_mask_pn,
+                    grid_shape,
+                )
 
         container_dict = {
             "container_domain_bounds": container_domain_bounds,
@@ -534,7 +498,9 @@ class IndicesBoundaryMasker(Operator):
 
     @Operator.register_backend(ComputeBackend.NEON)
     def neon_implementation(self, bclist, bc_mask, missing_mask, start_index=None):
-        # NEON is the public backend name; Carbon runs the containers underneath.
+        # NEON is the public backend name; Carbon runs the kernels underneath.
+        import carbon
+
         # get the grid shape
         grid_shape = self.helper_masker.get_grid_shape(bc_mask)
 
@@ -544,34 +510,32 @@ class IndicesBoundaryMasker(Operator):
         # Prepare the first kernel inputs for all items in boundary condition list
         wp_bc_indices, wp_id_numbers, wp_is_interior = self._prepare_kernel_inputs(bclist, grid_shape, start_index)
 
-        # Launch the first container
-        container_domain_bounds = self.neon_container["container_domain_bounds"](
-            wp_bc_indices,
-            wp_id_numbers,
-            wp_is_interior,
-            bc_mask,
-            missing_mask,
-            grid_shape,
-        )
-        container_domain_bounds.run(0)
-
-        # If there are no interior boundary conditions, skip the rest and retun early
-        if not bc_interior:
-            return bc_mask, missing_mask
+        kernels = [
+            self.neon_container["container_domain_bounds"](
+                wp_bc_indices,
+                wp_id_numbers,
+                wp_is_interior,
+                bc_mask,
+                missing_mask,
+                grid_shape,
+            )
+        ]
 
         # Prepare the second and third kernel inputs for only a subset of boundary conditions associated with the interior
         # Note 1: launching order of the following kernels are important here!
         # Note 2: Due to race conditioning, the two kernels cannot be fused together.
-        wp_bc_indices, wp_id_numbers, _ = self._prepare_kernel_inputs(bc_interior, grid_shape)
-        container_interior_missing_mask = self.neon_container["container_interior_missing_mask"](wp_bc_indices, bc_mask, missing_mask, grid_shape)
-        container_interior_missing_mask.run(0)
+        if bc_interior:
+            wp_bc_indices, wp_id_numbers, _ = self._prepare_kernel_inputs(bc_interior, grid_shape)
+            kernels.append(self.neon_container["container_interior_missing_mask"](wp_bc_indices, bc_mask, missing_mask, grid_shape))
+            kernels.append(self.neon_container["container_interior_bc_mask"](wp_bc_indices, wp_id_numbers, bc_mask))
 
-        # Launch the third container
-        container_interior_bc_mask = self.neon_container["container_interior_bc_mask"](
-            wp_bc_indices,
-            wp_id_numbers,
-            bc_mask,
-        )
-        container_interior_bc_mask.run(0)
+        # The skeleton orders the kernels by their field accesses and refreshes the bc_mask halo
+        # before the interior missing-mask kernel reads neighbours across GPUs.
+        skeleton = carbon.Skeleton(bc_mask.get_grid().system)
+        skeleton.sequence("IndicesBoundaryMasker", kernels)
+        skeleton.run()
+        skeleton.delete()
+        for kernel in kernels:
+            kernel.delete()
 
         return bc_mask, missing_mask

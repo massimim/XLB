@@ -59,6 +59,12 @@ class MeshMaskerAABBClose(MeshBoundaryMasker):
     def _construct_warp(self):
         # Make constants for warp
         _c = self.velocity_set.c
+        # carbon.ops for the Neon (Carbon) functionals; None keeps WARP runs free of a Carbon import.
+        cops = None
+        if self.compute_backend == ComputeBackend.NEON:
+            import carbon
+
+            cops = carbon.ops
         _q = self.velocity_set.q
         _opp_indices = self.velocity_set.opp_indices
         TILE_SIZE = wp.constant(self.tile_size)
@@ -97,8 +103,8 @@ class MeshMaskerAABBClose(MeshBoundaryMasker):
                 if l == lattice_central_index:
                     continue
                 is_valid = wp.bool(False)
-                ngh = wp.neon_ngh_idx(wp.int8(_c[0, l]), wp.int8(_c[1, l]), wp.int8(_c[2, l]))
-                ngh_val = wp.neon_read_ngh(mask_field, index, ngh, 0, wp.uint8(0), is_valid)
+                ngh = cops.ngh_idx(wp.int8(_c[0, l]), wp.int8(_c[1, l]), wp.int8(_c[2, l]))
+                ngh_val = mask_field.read_ngh(index, ngh, 0, wp.uint8(0), is_valid)
                 if is_valid:
                     # Take the min value of all neighbors in bounds
                     min_val = wp.min(min_val, ngh_val)
@@ -112,8 +118,8 @@ class MeshMaskerAABBClose(MeshBoundaryMasker):
                 if l == lattice_central_index:
                     continue
                 is_valid = wp.bool(False)
-                ngh = wp.neon_ngh_idx(wp.int8(_c[0, l]), wp.int8(_c[1, l]), wp.int8(_c[2, l]))
-                ngh_val = wp.neon_read_ngh(mask_field, index, ngh, 0, wp.uint8(0), is_valid)
+                ngh = cops.ngh_idx(wp.int8(_c[0, l]), wp.int8(_c[1, l]), wp.int8(_c[2, l]))
+                ngh_val = mask_field.read_ngh(index, ngh, 0, wp.uint8(0), is_valid)
                 if is_valid:
                     max_val = wp.max(max_val, ngh_val)
             self.write_field(mask_field_out, index, 0, max_val)

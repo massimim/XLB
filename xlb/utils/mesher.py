@@ -479,40 +479,31 @@ class MultiresIO(object):
 
     def _construct_neon_container(self):
         """
-        Constructs a NEON container for exporting multi-resolution data to HDF5.
-        This container will be used to transfer multi-resolution NEON fields into stacked warp fields.
+        Constructs a Carbon kernel for exporting multi-resolution data to HDF5.
+        This kernel will be used to transfer multi-resolution NEON fields into stacked warp fields.
         """
-        import neon
+        import carbon
 
-        @neon.Container.factory(name="HDF5MultiresExporter")
-        def container(
-            field_neon: Any,
-            field_warp: Any,
-            origin: Any,
-            level: Any,
-        ):
-            def launcher(loader: neon.Loader):
-                loader.set_mres_grid(field_neon.get_grid(), level)
-                field_neon_hdl = loader.get_mres_read_handle(field_neon)
-                refinement = 2**level
+        @carbon.kernel(name="HDF5MultiresExporter")
+        def container(loader: carbon.Loader, field_neon: Any, field_warp: Any, origin: Any, level: int):
+            loader.set_grid(field_neon.get_grid(), level=level)
+            field_neon_hdl = loader.read(field_neon)
+            field_warp_hdl = loader.array([field_warp])
+            refinement = 2**level
 
-                @wp.func
-                def kernel(index: Any):
-                    cIdx = wp.neon_global_idx(field_neon_hdl, index)
-                    # Get local indices by dividing the global indices (associated with the finest level) by 2^level
-                    # Subtract the origin to get the local indices in the warp field
-                    lx = wp.neon_get_x(cIdx) // refinement - origin[0]
-                    ly = wp.neon_get_y(cIdx) // refinement - origin[1]
-                    lz = wp.neon_get_z(cIdx) // refinement - origin[2]
+            @loader.compute
+            def kernel(index: Any):
+                cIdx = field_neon_hdl.global_idx(index)
+                # Get local indices by dividing the global indices (associated with the finest level) by 2^level
+                # Subtract the origin to get the local indices in the warp field
+                lx = carbon.ops.get_x(cIdx) // refinement - origin[0]
+                ly = carbon.ops.get_y(cIdx) // refinement - origin[1]
+                lz = carbon.ops.get_z(cIdx) // refinement - origin[2]
 
-                    # write the values to the warp field
-                    cardinality = field_warp.shape[0]
-                    for card in range(cardinality):
-                        field_warp[card, lx, ly, lz] = self.store_dtype(wp.neon_read(field_neon_hdl, index, card))
-
-                loader.declare_kernel(kernel)
-
-            return launcher
+                # write the values to the warp field
+                cardinality = field_warp_hdl.shape[0]
+                for card in range(cardinality):
+                    field_warp_hdl[card, lx, ly, lz] = self.store_dtype(field_neon_hdl.read(index, card))
 
         return container
 
@@ -520,7 +511,6 @@ class MultiresIO(object):
         """
         Extracts and prepares the fields data from the NEON fields for export.
         """
-        import neon
 
         # Check if the field_neon_dict is empty
         if not field_neon_dict:
@@ -528,7 +518,7 @@ class MultiresIO(object):
 
         # Ensure that this operator is called on multires grids
         grid_mres = next(iter(field_neon_dict.values())).get_grid()
-        assert grid_mres.name == "mGrid", f"Operation {self.__class__.__name__} is only applicable to multi-resolution cases!"
+        assert grid_mres.name == "Mgrid", f"Operation {self.__class__.__name__} is only applicable to multi-resolution cases!"
 
         for field_name in field_neon_dict.keys():
             assert field_name in self.field_name_cardinality_dict.keys(), (
@@ -553,8 +543,8 @@ class MultiresIO(object):
                 continue
             for level in range(num_levels):
                 # Create the container and run it to fill the warp fields
-                c = self.container(field_neon_dict[field_name], self.field_warp_dict[field_name][level], self.origin_list[level], level)
-                c.run(0, container_runtime=neon.Container.ContainerRuntime.neon)
+                with self.container(field_neon_dict[field_name], self.field_warp_dict[field_name][level], self.origin_list[level], level) as c:
+                    c.run(0)
 
                 # Ensure all operations are complete before converting to JAX and Numpy arrays
                 wp.synchronize()

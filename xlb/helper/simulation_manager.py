@@ -117,9 +117,10 @@ class MultiresSimulationManager(MultiresIncompressibleNavierStokesStepper):
         self.macro(self.f_0, self.bc_mask, self.rho, self.u, streamId=0)
 
         wp.synchronize()
-        self.u.update_host(0)
-        wp.synchronize()
-        self.u.export_vti(f"{fname_prefix}{self.iteration_idx}.vti", "u")
+        for level in range(self.count_levels):
+            self.u.update_host(level)
+            suffix = "" if level == 0 else f"_L{level}"
+            self.u.export_vti(f"{fname_prefix}{self.iteration_idx}{suffix}.vti", level, "u")
         print("DONE exporting macroscopic")
 
         return
@@ -127,7 +128,7 @@ class MultiresSimulationManager(MultiresIncompressibleNavierStokesStepper):
     def step(self):
         """Advance the simulation by one coarsest-level timestep.
 
-        Internally this executes the pre-compiled Neon skeleton which
+        Internally this executes the pre-compiled Carbon skeleton which
         performs the correct number of sub-steps at each finer level
         according to the acoustic-scaling time refinement ratio.
         """
@@ -170,15 +171,15 @@ class MultiresSimulationManager(MultiresIncompressibleNavierStokesStepper):
             self.add_to_app(app=app, op_name=op_name, level=level, **fields_swapped, **extra)
 
     def _construct_stepper_skeleton(self):
-        import neon
+        """Build the Carbon skeleton that encodes the recursive time-stepping order.
 
-        """Build the Neon skeleton that encodes the recursive time-stepping order.
-
-        The skeleton is a list of Neon container invocations that, when
+        The skeleton is a list of Carbon kernels that, when
         executed in sequence, perform one coarsest-level timestep with the
         correct sub-cycling at finer levels.  The structure depends on
         ``self.mres_perf_opt``.
         """
+        import carbon
+
         self.app = []
 
         stream_abc = {"coalescence_factor": self.coalescence_factor, "timestep": 0}
@@ -227,18 +228,19 @@ class MultiresSimulationManager(MultiresIncompressibleNavierStokesStepper):
             raise ValueError(f"Unknown optimization level: {self.mres_perf_opt}")
 
         # Pre-recursion SFV mask setup
+        sfv_levels = []
         if self.mres_perf_opt == MresPerfOptimizationType.FUSION_AT_FINEST_SFV:
-            wp.synchronize()
-            self.neon_container["SFV_reset_bc_mask"](0, self.f_0, self.f_1, self.bc_mask, self.bc_mask).run(0)
-            wp.synchronize()
+            sfv_levels = [0]
         elif self.mres_perf_opt == MresPerfOptimizationType.FUSION_AT_FINEST_SFV_ALL:
+            sfv_levels = list(range(self.f_0.get_grid().num_levels))
+        if sfv_levels:
             wp.synchronize()
-            for l in range(self.f_0.get_grid().num_levels):
-                self.neon_container["SFV_reset_bc_mask"](l, self.f_0, self.f_1, self.bc_mask, self.bc_mask).run(0)
+            for l in sfv_levels:
+                with self.neon_container["SFV_reset_bc_mask"](l, self.f_0, self.f_1, self.bc_mask, self.missing_mask) as k:
+                    k.run(0)
             wp.synchronize()
 
         self._build_recursion(self.count_levels - 1, self.app, config)
 
-        bk = self.grid.get_neon_backend()
-        self.sk = neon.Skeleton(backend=bk)
+        self.sk = carbon.Skeleton(self.grid.get_neon_backend())
         self.sk.sequence("mres_nse_stepper", self.app)

@@ -148,6 +148,12 @@ class ExtrapolationOutflowBC(BoundaryCondition):
         # Set local constants
         sound_speed = self.compute_dtype(1.0 / wp.sqrt(3.0))
         _c = self.velocity_set.c
+        # carbon.ops for the Neon (Carbon) functional; None keeps WARP runs free of a Carbon import.
+        cops = None
+        if self.compute_backend == ComputeBackend.NEON:
+            import carbon
+
+            cops = carbon.ops
         _q = self.velocity_set.q
         _opp_indices = self.velocity_set.opp_indices
 
@@ -233,12 +239,12 @@ class ExtrapolationOutflowBC(BoundaryCondition):
                     offset = wp.vec3i(-_c[0, lattice_dir], -_c[1, lattice_dir], -_c[2, lattice_dir])
                     for d in range(self.velocity_set.d):
                         offset[d] = offset[d] - nv[d]
-                    offset_pull_index = wp.neon_ngh_idx(wp.int8(offset[0]), wp.int8(offset[1]), wp.int8(offset[2]))
+                    offset_pull_index = cops.ngh_idx(wp.int8(offset[0]), wp.int8(offset[1]), wp.int8(offset[2]))
 
                     # The following is the post-streaming values of the neighbor cell
                     # This function reads a field value at a given neighboring index and direction.
                     unused_is_valid = wp.bool(False)
-                    f_aux = self.compute_dtype(wp.neon_read_ngh(f_0, index, offset_pull_index, lattice_dir, self.store_dtype(0.0), unused_is_valid))
+                    f_aux = self.compute_dtype(f_0.read_ngh(index, offset_pull_index, lattice_dir, self.store_dtype(0.0), unused_is_valid))
                     _f[_opp_indices[lattice_dir]] = (self.compute_dtype(1.0) - sound_speed) * _f_pre[lattice_dir] + sound_speed * f_aux
             return _f
 

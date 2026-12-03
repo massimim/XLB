@@ -76,34 +76,24 @@ class Macroscopic(Operator):
         # Set local vectors
         _f_vec = wp.types.vector(length=self.velocity_set.q, dtype=self.compute_dtype)
 
-        @carbon.kernel("macroscopic")
-        def container(
-            f_field: Any,
-            rho_field: Any,
-            u_fild: Any,
-        ):
-            _d = self.velocity_set.d
+        _d = self.velocity_set.d
 
-            def macroscopic_ll(loader: carbon.Loader):
-                loader.set_grid(f_field.get_grid())
+        @carbon.kernel(name="macroscopic")
+        def container(loader: carbon.Loader, f_field: Any, rho_field: Any, u_field: Any):
+            loader.set_grid(f_field.get_grid())
+            rho = loader.write(rho_field)
+            u = loader.write(u_field)
+            f = loader.read(f_field)
 
-                rho = loader.get_read_handle(rho_field)
-                u = loader.get_read_handle(u_fild)
-                f = loader.get_read_handle(f_field)
-
-                @wp.func
-                def macroscopic_cl(gIdx: Any):
-                    _f = _f_vec()
-                    for l in range(self.velocity_set.q):
-                        _f[l] = self.compute_dtype(wp.neon_read(f, gIdx, l))
-                    _rho, _u = functional(_f)
-                    wp.neon_write(rho, gIdx, 0, self.store_dtype(_rho))
-                    for d in range(_d):
-                        wp.neon_write(u, gIdx, d, self.store_dtype(_u[d]))
-
-                loader.declare_kernel(macroscopic_cl)
-
-            return macroscopic_ll
+            @loader.compute
+            def macroscopic_cl(gIdx: Any):
+                _f = _f_vec()
+                for l in range(self.velocity_set.q):
+                    _f[l] = self.compute_dtype(f.read(gIdx, l))
+                _rho, _u = functional(_f)
+                rho.write(gIdx, 0, self.store_dtype(_rho))
+                for d in range(_d):
+                    u.write(gIdx, d, self.store_dtype(_u[d]))
 
         return functional, container
 

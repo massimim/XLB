@@ -1,23 +1,13 @@
 """
 3D flow past a sphere with multi-resolution LBM.
 
-Demonstrates the multi-resolution Neon backend for a 3-D Poiseuille-
+Demonstrates the multi-resolution NEON (Carbon) backend for a 3-D Poiseuille-
 inlet flow past a sphere inside a nested cuboid multi-resolution domain.
 Uses AABB-Close voxelization with halfway bounce-back on the sphere surface and
 computes lift/drag via momentum transfer.
 """
 
-try:
-    import neon
-except ModuleNotFoundError:
-    import sys
-
-    raise ModuleNotFoundError(
-        "The 'neon' module is required for this example (Neon backend). "
-        "Install with: pip install 'xlb[neon]'. "
-        f"You are on Python {sys.version_info.major}.{sys.version_info.minor}; "
-        "the current Neon wheel requires Python 3.11 or 3.12. Use an appropriate environment (e.g. pyenv, conda, or venv)."
-    ) from None
+import carbon
 import warp as wp
 import numpy as np
 import time
@@ -145,7 +135,7 @@ grid = multires_grid_factory(
     grid_shape_finest,
     velocity_set=velocity_set,
     sparsity_pattern_list=sparsity_pattern,
-    sparsity_pattern_origins=[neon.Index_3d(*box_origin) for box_origin in level_origins],
+    sparsity_pattern_origins=[carbon.Index_3d(*box_origin) for box_origin in level_origins],
 )
 
 # Define Boundary Indices

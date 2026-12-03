@@ -73,11 +73,6 @@ class NeonGrid(Grid):
         return self.velocity_set
 
     def _initialize_backend(self):
-        # NOTE: device subset selection (dev_idx_list) is not yet plumbed through the
-        # Carbon C-ABI; Carbon uses every visible CUDA device (honour CUDA_VISIBLE_DEVICES
-        # to restrict). Tracked as a follow-up. We still record the requested list.
-        dev_idx_list = self.config["device_list"]
-
         if len(self.shape) == 2:
             self.dim = carbon.Index_3d(self.shape[0], 1, self.shape[1])
             self.neon_stencil = [[int(self.velocity_set._c[0, q]), 0, int(self.velocity_set._c[1, q])] for q in range(self.velocity_set.q)]
@@ -94,7 +89,7 @@ class NeonGrid(Grid):
         if gate is None:
             raise RuntimeError("Carbon runtime not initialized; call xlb.init(..., default_backend=ComputeBackend.NEON, ...) first")
 
-        self.bk = carbon.System(gate)
+        self.bk = carbon.System(gate, devices=self.config["device_list"])
         self.grid = carbon.Dense(self.bk, self.dim.x, self.dim.y, self.dim.z, halo_radius=halo_radius)
 
     def create_field(

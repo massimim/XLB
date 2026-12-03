@@ -1,7 +1,7 @@
 """
-Multi-resolution sparse grid backed by the Neon ``mGrid`` runtime.
+Multi-resolution sparse grid backed by Carbon's ``Mgrid``.
 
-This module wraps ``neon.multires.mGrid`` and exposes it through the
+This module wraps ``carbon.Mgrid`` and exposes it through the
 :class:`Grid` interface.  The grid is hierarchical: level 0 is the finest
 and level *N-1* is the coarsest.  Each coarser level has half the
 resolution of the level below it (refinement factor 2).
@@ -9,7 +9,7 @@ resolution of the level below it (refinement factor 2).
 
 import numpy as np
 import warp as wp
-import neon
+import carbon
 from .grid import Grid
 from xlb.precision_policy import Precision
 from xlb.compute_backend import ComputeBackend
@@ -18,9 +18,9 @@ from xlb import DefaultConfig
 
 
 class NeonMultiresGrid(Grid):
-    """Hierarchical multi-resolution grid on the Neon backend.
+    """Hierarchical multi-resolution grid on the Neon (Carbon) backend.
 
-    Wraps ``neon.multires.mGrid``.  Each level is described by a boolean
+    Wraps ``carbon.Mgrid``.  Each level is described by a boolean
     sparsity pattern (active-voxel mask) and an integer origin that
     places it within the finest-level coordinate system.
 
@@ -33,9 +33,10 @@ class NeonMultiresGrid(Grid):
     sparsity_pattern_list : list of np.ndarray
         One boolean/int array per level indicating which voxels are active.
         Index 0 = finest level, index *N-1* = coarsest.
-    sparsity_pattern_origins : list of neon.Index_3d
-        Origin offset for each level's pattern in the finest-level
-        coordinate system.
+    sparsity_pattern_origins : list of carbon.Index_3d or (x, y, z)
+        Origin offset of each level's pattern, in that level's coordinates.
+    backend_config : dict, optional
+        ``{"device_list": [...]}``; defaults to ``[0]``.
     """
 
     def __init__(
@@ -43,8 +44,10 @@ class NeonMultiresGrid(Grid):
         shape,
         velocity_set,
         sparsity_pattern_list: List[np.ndarray],
-        sparsity_pattern_origins: List[neon.Index_3d],
+        sparsity_pattern_origins: List[carbon.Index_3d],
+        backend_config=None,
     ):
+        self.config = backend_config or {"device_list": [0]}
         self.bk = None
         self.dim = None
         self.grid = None
@@ -60,45 +63,31 @@ class NeonMultiresGrid(Grid):
         return self.velocity_set
 
     def _initialize_backend(self):
-        num_devs = 1
-        dev_idx_list = list(range(num_devs))
-
         if len(self.shape) == 2:
-            import py_neon
-
-            self.dim = py_neon.Index_3d(self.shape[0], 1, self.shape[1])
-            self.neon_stencil = []
-            for q in range(self.velocity_set.q):
-                xval, yval = self.velocity_set._c[:, q]
-                self.neon_stencil.append([xval, 0, yval])
-
+            self.dim = carbon.Index_3d(self.shape[0], 1, self.shape[1])
         else:
-            self.dim = neon.Index_3d(self.shape[0], self.shape[1], self.shape[2])
+            self.dim = carbon.Index_3d(self.shape[0], self.shape[1], self.shape[2])
 
-            self.neon_stencil = []
-            for q in range(self.velocity_set.q):
-                xval, yval, zval = self.velocity_set._c[:, q]
-                self.neon_stencil.append([xval, yval, zval])
-
-        self.bk = neon.Backend(runtime=neon.Backend.Runtime.stream, dev_idx_list=dev_idx_list)
-
-        self.grid = neon.multires.mGrid(
-            backend=self.bk,
-            dim=self.dim,
+        gate = DefaultConfig.carbon_gate
+        if gate is None:
+            raise RuntimeError("Carbon runtime not initialized; call xlb.init(..., default_backend=ComputeBackend.NEON, ...) first")
+        self.bk = carbon.System(gate, devices=self.config["device_list"])
+        self.grid = carbon.Mgrid(
+            self.bk,
+            self.dim.x,
+            self.dim.y,
+            self.dim.z,
+            ref_factor=self.refinement_factor,
             sparsity_pattern_list=self.sparsity_pattern_list,
             sparsity_pattern_origins=self.sparsity_pattern_origins,
-            stencil=self.neon_stencil,
         )
-        # Print grid stats about voxel distribution between levels.
-        self.grid.print_info()
-        pass
 
     def create_field(
         self,
         cardinality: int,
         dtype: Literal[Precision.FP32, Precision.FP64, Precision.FP16] = None,
         fill_value=None,
-        neon_memory_type: neon.MemoryType = neon.MemoryType.host_device(),
+        neon_memory_type=None,
     ):
         """Allocate a new multi-resolution Neon field.
 
@@ -114,20 +103,16 @@ class NeonMultiresGrid(Grid):
             global config.
         fill_value : float, optional
             Value to fill every element with.  ``None`` means zero.
-        neon_memory_type : neon.MemoryType
-            Memory residency (host, device, or both).
+        neon_memory_type : ignored
+            Kept for call compatibility; Carbon fields live on the device.
 
         Returns
         -------
-        neon.multires.mField
+        carbon.MgridField
             The newly allocated multi-resolution field.
         """
         dtype = dtype.wp_dtype if dtype else DefaultConfig.default_precision_policy.store_precision.wp_dtype
-        field = self.grid.new_field(
-            cardinality=cardinality,
-            dtype=dtype,
-            memory_type=neon_memory_type,
-        )
+        field = self.grid.new_field(cardinality, dtype=dtype)
         for l in range(self.count_levels):
             if fill_value is None:
                 field.zero_run(l, stream_idx=0)
@@ -136,7 +121,7 @@ class NeonMultiresGrid(Grid):
         return field
 
     def get_neon_backend(self):
-        """Return the underlying ``neon.Backend`` instance."""
+        """Return the underlying ``carbon.System``."""
         return self.bk
 
     def level_to_shape(self, level):

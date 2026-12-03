@@ -148,36 +148,24 @@ class MeshMaskerAABB(MeshBoundaryMasker):
         functional, _ = self._construct_warp()
 
         @carbon.kernel(name="MeshMaskerAABB")
-        def container(
-            mesh_id: Any,
-            id_number: Any,
-            distances: Any,
-            bc_mask: Any,
-            missing_mask: Any,
-            needs_mesh_distance: Any,
-        ):
-            def aabb_launcher(loader: carbon.Loader):
-                loader.set_grid(bc_mask.get_grid())
-                bc_mask_pn = loader.get_write_handle(bc_mask)
-                missing_mask_pn = loader.get_write_handle(missing_mask)
-                distances_pn = loader.get_write_handle(distances)
+        def container(loader: carbon.Loader, mesh_id: Any, id_number: Any, distances: Any, bc_mask: Any, missing_mask: Any, needs_mesh_distance: Any):
+            loader.set_grid(bc_mask.get_grid())
+            bc_mask_pn = loader.read_write(bc_mask)
+            missing_mask_pn = loader.read_write(missing_mask)
+            distances_pn = loader.read_write(distances)
 
-                @wp.func
-                def aabb_kernel(index: Any):
-                    # apply the functional
-                    functional(
-                        index,
-                        mesh_id,
-                        id_number,
-                        distances_pn,
-                        bc_mask_pn,
-                        missing_mask_pn,
-                        needs_mesh_distance,
-                    )
-
-                loader.declare_kernel(aabb_kernel)
-
-            return aabb_launcher
+            @loader.compute
+            def aabb_kernel(index: Any):
+                # apply the functional
+                functional(
+                    index,
+                    mesh_id,
+                    id_number,
+                    distances_pn,
+                    bc_mask_pn,
+                    missing_mask_pn,
+                    needs_mesh_distance,
+                )
 
         return functional, container
 

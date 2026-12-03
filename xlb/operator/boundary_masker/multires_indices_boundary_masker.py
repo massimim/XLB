@@ -35,7 +35,7 @@ class MultiresIndicesBoundaryMasker(IndicesBoundaryMasker):
             raise NotImplementedError(f"Operator {self.__class__.__name__} not supported in {self.compute_backend} backend.")
 
     def _construct_neon(self):
-        import neon
+        import carbon
 
         # Use the warp functional for the NEON backend
         functional_dict, _ = self._construct_warp()
@@ -43,92 +43,66 @@ class MultiresIndicesBoundaryMasker(IndicesBoundaryMasker):
         functional_interior_bc_mask = functional_dict.get("functional_interior_bc_mask")
         functional_interior_missing_mask = functional_dict.get("functional_interior_missing_mask")
 
-        @neon.Container.factory(name="IndicesBoundaryMasker_DomainBounds")
+        @carbon.kernel(name="IndicesBoundaryMasker_DomainBounds")
         def container_domain_bounds(
-            wp_bc_indices,
-            wp_id_numbers,
-            wp_is_interior,
-            bc_mask,
-            missing_mask,
-            grid_shape,
-            level,
+            loader: carbon.Loader, wp_bc_indices, wp_id_numbers, wp_is_interior, bc_mask, missing_mask, grid_shape, level: int
         ):
-            def domain_bounds_launcher(loader: neon.Loader):
-                loader.set_mres_grid(bc_mask.get_grid(), level)
-                bc_mask_pn = loader.get_mres_write_handle(bc_mask)
-                missing_mask_pn = loader.get_mres_write_handle(missing_mask)
+            loader.set_grid(bc_mask.get_grid(), level=level)
+            bc_mask_pn = loader.read_write(bc_mask)
+            missing_mask_pn = loader.read_write(missing_mask)
+            bc_indices = loader.array(wp_bc_indices)
+            id_numbers = loader.array(wp_id_numbers)
+            is_interior = loader.array(wp_is_interior)
 
-                @wp.func
-                def domain_bounds_kernel(index: Any):
-                    # apply the functional
-                    functional_domain_bounds(
-                        index,
-                        wp_bc_indices,
-                        wp_id_numbers,
-                        wp_is_interior,
-                        bc_mask_pn,
-                        missing_mask_pn,
-                        grid_shape,
-                        level,
-                    )
+            @loader.compute
+            def domain_bounds_kernel(index: Any):
+                # apply the functional
+                functional_domain_bounds(
+                    index,
+                    bc_indices,
+                    id_numbers,
+                    is_interior,
+                    bc_mask_pn,
+                    missing_mask_pn,
+                    grid_shape,
+                    level,
+                )
 
-                loader.declare_kernel(domain_bounds_kernel)
+        @carbon.kernel(name="IndicesBoundaryMasker_InteriorBcMask")
+        def container_interior_bc_mask(loader: carbon.Loader, wp_bc_indices, wp_id_numbers, bc_mask, level: int):
+            loader.set_grid(bc_mask.get_grid(), level=level)
+            bc_mask_pn = loader.read_write(bc_mask)
+            bc_indices = loader.array(wp_bc_indices)
+            id_numbers = loader.array(wp_id_numbers)
 
-            return domain_bounds_launcher
+            @loader.compute
+            def interior_bc_mask_kernel(index: Any):
+                # apply the functional
+                functional_interior_bc_mask(
+                    index,
+                    bc_indices,
+                    id_numbers,
+                    bc_mask_pn,
+                )
 
-        @neon.Container.factory(name="IndicesBoundaryMasker_InteriorBcMask")
-        def container_interior_bc_mask(
-            wp_bc_indices,
-            wp_id_numbers,
-            bc_mask,
-            level,
-        ):
-            def interior_bc_mask_launcher(loader: neon.Loader):
-                loader.set_mres_grid(bc_mask.get_grid(), level)
-                bc_mask_pn = loader.get_mres_write_handle(bc_mask)
+        @carbon.kernel(name="IndicesBoundaryMasker_InteriorMissingMask")
+        def container_interior_missing_mask(loader: carbon.Loader, wp_bc_indices, bc_mask, missing_mask, grid_shape, level: int):
+            loader.set_grid(bc_mask.get_grid(), level=level)
+            bc_mask_pn = loader.read_stencil(bc_mask)
+            missing_mask_pn = loader.read_write(missing_mask)
+            bc_indices = loader.array(wp_bc_indices)
 
-                @wp.func
-                def interior_bc_mask_kernel(index: Any):
-                    # apply the functional
-                    functional_interior_bc_mask(
-                        index,
-                        wp_bc_indices,
-                        wp_id_numbers,
-                        bc_mask_pn,
-                    )
-
-                loader.declare_kernel(interior_bc_mask_kernel)
-
-            return interior_bc_mask_launcher
-
-        @neon.Container.factory(name="IndicesBoundaryMasker_InteriorMissingMask")
-        def container_interior_missing_mask(
-            wp_bc_indices,
-            bc_mask,
-            missing_mask,
-            grid_shape,
-            level,
-        ):
-            def interior_bc_mask_launcher(loader: neon.Loader):
-                loader.set_mres_grid(bc_mask.get_grid(), level)
-                bc_mask_pn = loader.get_mres_write_handle(bc_mask)
-                missing_mask_pn = loader.get_mres_write_handle(missing_mask)
-
-                @wp.func
-                def interior_missing_mask_kernel(index: Any):
-                    # apply the functional
-                    functional_interior_missing_mask(
-                        index,
-                        wp_bc_indices,
-                        bc_mask_pn,
-                        missing_mask_pn,
-                        grid_shape,
-                        level,
-                    )
-
-                loader.declare_kernel(interior_missing_mask_kernel)
-
-            return interior_bc_mask_launcher
+            @loader.compute
+            def interior_missing_mask_kernel(index: Any):
+                # apply the functional
+                functional_interior_missing_mask(
+                    index,
+                    bc_indices,
+                    bc_mask_pn,
+                    missing_mask_pn,
+                    grid_shape,
+                    level,
+                )
 
         container_dict = {
             "container_domain_bounds": container_domain_bounds,
@@ -140,11 +114,12 @@ class MultiresIndicesBoundaryMasker(IndicesBoundaryMasker):
 
     @Operator.register_backend(ComputeBackend.NEON)
     def neon_implementation(self, bclist, bc_mask, missing_mask, start_index=None):
-        import neon
+        import carbon
 
         grid = bc_mask.get_grid()
         num_levels = grid.num_levels
         grid_shape_finest = self.helper_masker.get_grid_shape(bc_mask)
+        kernels = []
         for level in range(num_levels):
             # Create a copy of the boundary condition list for the current level if the indices at that level are not empty
             bclist_at_level = []
@@ -171,17 +146,17 @@ class MultiresIndicesBoundaryMasker(IndicesBoundaryMasker):
             # Prepare the first kernel inputs for all items in boundary condition list
             wp_bc_indices, wp_id_numbers, wp_is_interior = self._prepare_kernel_inputs(bclist_at_level, grid_shape_at_level)
 
-            # Launch the first container
-            container_domain_bounds = self.neon_container["container_domain_bounds"](
-                wp_bc_indices,
-                wp_id_numbers,
-                wp_is_interior,
-                bc_mask,
-                missing_mask,
-                grid_shape_finest_warp,
-                level,
+            kernels.append(
+                self.neon_container["container_domain_bounds"](
+                    wp_bc_indices,
+                    wp_id_numbers,
+                    wp_is_interior,
+                    bc_mask,
+                    missing_mask,
+                    grid_shape_finest_warp,
+                    level,
+                )
             )
-            container_domain_bounds.run(0, container_runtime=neon.Container.ContainerRuntime.neon)
 
             # If there are no interior boundary conditions, skip the rest of the processing for this level
             if not bc_interior:
@@ -191,22 +166,17 @@ class MultiresIndicesBoundaryMasker(IndicesBoundaryMasker):
             # Note 1: launching order of the following kernels are important here!
             # Note 2: Due to race conditioning, the two kernels cannot be fused together.
             wp_bc_indices, wp_id_numbers, _ = self._prepare_kernel_inputs(bc_interior, grid_shape_at_level)
-            container_interior_missing_mask = self.neon_container["container_interior_missing_mask"](
-                wp_bc_indices,
-                bc_mask,
-                missing_mask,
-                grid_shape_finest_warp,
-                level,
+            kernels.append(
+                self.neon_container["container_interior_missing_mask"](wp_bc_indices, bc_mask, missing_mask, grid_shape_finest_warp, level)
             )
-            container_interior_missing_mask.run(0, container_runtime=neon.Container.ContainerRuntime.neon)
+            kernels.append(self.neon_container["container_interior_bc_mask"](wp_bc_indices, wp_id_numbers, bc_mask, level))
 
-            # Launch the third container
-            container_interior_bc_mask = self.neon_container["container_interior_bc_mask"](
-                wp_bc_indices,
-                wp_id_numbers,
-                bc_mask,
-                level,
-            )
-            container_interior_bc_mask.run(0, container_runtime=neon.Container.ContainerRuntime.neon)
+        if kernels:
+            skeleton = carbon.Skeleton(grid.system)
+            skeleton.sequence("MultiresIndicesBoundaryMasker", kernels)
+            skeleton.run()
+            skeleton.delete()
+            for kernel in kernels:
+                kernel.delete()
 
         return bc_mask, missing_mask

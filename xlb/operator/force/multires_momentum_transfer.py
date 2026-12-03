@@ -75,42 +75,31 @@ class MultiresMomentumTransfer(MomentumTransfer):
         super().__init__(no_slip_bc_instance, operation_sequence, velocity_set, precision_policy, compute_backend)
 
     def _construct_neon(self):
-        import neon
+        import carbon
 
         # Use the warp functional for the NEON backend
         functional, _ = self._construct_warp()
 
-        @neon.Container.factory(name="MomentumTransfer")
-        def container(
-            f_0: Any,
-            f_1: Any,
-            bc_mask: Any,
-            missing_mask: Any,
-            force: Any,
-            level: Any,
-        ):
-            def container_launcher(loader: neon.Loader):
-                loader.set_mres_grid(bc_mask.get_grid(), level)
-                bc_mask_pn = loader.get_mres_write_handle(bc_mask)
-                missing_mask_pn = loader.get_mres_write_handle(missing_mask)
-                f_0_pn = loader.get_mres_write_handle(f_0)
-                f_1_pn = loader.get_mres_write_handle(f_1)
+        @carbon.kernel(name="MomentumTransfer")
+        def container(loader: carbon.Loader, f_0: Any, f_1: Any, bc_mask: Any, missing_mask: Any, force: Any, level: int):
+            loader.set_grid(bc_mask.get_grid(), level=level)
+            bc_mask_pn = loader.read(bc_mask)
+            missing_mask_pn = loader.read(missing_mask)
+            f_0_pn = loader.read(f_0)
+            f_1_pn = loader.read(f_1)
+            force_arr = loader.array(force)
 
-                @wp.func
-                def container_kernel(index: Any):
-                    # apply the functional
-                    functional(
-                        index,
-                        f_0_pn,
-                        f_1_pn,
-                        bc_mask_pn,
-                        missing_mask_pn,
-                        force,
-                    )
-
-                loader.declare_kernel(container_kernel)
-
-            return container_launcher
+            @loader.compute
+            def container_kernel(index: Any):
+                # apply the functional
+                functional(
+                    index,
+                    f_0_pn,
+                    f_1_pn,
+                    bc_mask_pn,
+                    missing_mask_pn,
+                    force_arr,
+                )
 
         return functional, container
 
@@ -123,17 +112,21 @@ class MultiresMomentumTransfer(MomentumTransfer):
         missing_mask,
         stream=0,
     ):
-        import neon
-
-        # Ensure the force is initialized to zero
-        self.force *= self.compute_dtype(0.0)
+        # One zeroed partial force per GPU, accumulated over all levels; Carbon kernels run on
+        # their own streams, so finish the zeroing before the launches and the launches before
+        # the readback.
+        system = f_0.get_grid().system
+        partial = [wp.zeros(1, dtype=self.force.dtype, device=system.get_device_name(g)) for g in range(system.get_num_devices())]
+        wp.synchronize()
 
         # Define the neon functionals needed for this operation
         self.fetcher_functional = self.fetcher.neon_functional
 
         grid = bc_mask.get_grid()
         for level in range(grid.num_levels):
-            # Launch the neon container
-            c = self.neon_container(f_0, f_1, bc_mask, missing_mask, self.force, level)
-            c.run(stream, container_runtime=neon.Container.ContainerRuntime.neon)
+            with self.neon_container(f_0, f_1, bc_mask, missing_mask, partial, level) as c:
+                c.run(stream)
+        wp.synchronize()
+        total = sum(p.numpy()[0] for p in partial)
+        self.force.assign(wp.array([total], dtype=self.force.dtype, device=self.force.device))
         return self.force.numpy()[0]

@@ -125,6 +125,8 @@ class Stream(Operator):
         return f_1
 
     def _construct_neon(self):
+        import carbon
+
         # Set local constants TODO: This is a hack and should be fixed with warp update
         _c = self.velocity_set.c
         _f_vec = wp.types.vector(length=self.velocity_set.q, dtype=self.compute_dtype)
@@ -139,11 +141,11 @@ class Stream(Operator):
             _f = _f_vec()
             for l in range(self.velocity_set.q):
                 # Get pull offset
-                ngh = wp.neon_ngh_idx(wp.int8(-_c[0, l]), wp.int8(-_c[1, l]), wp.int8(-_c[2, l]))
+                ngh = carbon.ops.ngh_idx(wp.int8(-_c[0, l]), wp.int8(-_c[1, l]), wp.int8(-_c[2, l]))
                 unused_is_valid = wp.bool(False)
 
                 # Read the distribution function from the neighboring cell in the pull direction
-                _f[l] = self.compute_dtype(wp.neon_read_ngh(f, index, ngh, l, self.store_dtype(0), unused_is_valid))
+                _f[l] = self.compute_dtype(f.read_ngh(index, ngh, l, self.store_dtype(0), unused_is_valid))
             return _f
 
         return functional, None

@@ -39,7 +39,7 @@ class MultiresMeshMaskerAABBClose(MeshMaskerAABBClose):
         self.neon_functional_dict, self.neon_container_dict = self._construct_neon()
 
     def _construct_neon(self):
-        import neon
+        import carbon
 
         # Use the warp functionals from the base (for reference), but implement NEON variants here
         functional_dict_warp, _ = self._construct_warp()
@@ -73,10 +73,10 @@ class MultiresMeshMaskerAABBClose(MeshMaskerAABBClose):
             cell_center = self.helper_masker.index_to_position(bc_mask_pn, index)
 
             # If already solid or bc, mark solid
-            solid_val = wp.neon_read(solid_mask_pn, index, 0)
-            bc_val = wp.neon_read(bc_mask_pn, index, 0)
+            solid_val = solid_mask_pn.read(index, 0)
+            bc_val = bc_mask_pn.read(index, 0)
             if solid_val == wp.uint8(BC_SOLID) or bc_val == wp.uint8(BC_SOLID):
-                wp.neon_write(bc_mask_pn, index, 0, wp.uint8(BC_SOLID))
+                bc_mask_pn.write(index, 0, wp.uint8(BC_SOLID))
                 return
 
             # loop lattice directions
@@ -86,9 +86,9 @@ class MultiresMeshMaskerAABBClose(MeshMaskerAABBClose):
                     continue
 
                 # If neighbor index is valid at this resolution level
-                ngh = wp.neon_ngh_idx(wp.int8(_c[0, direction_idx]), wp.int8(_c[1, direction_idx]), wp.int8(_c[2, direction_idx]))
+                ngh = carbon.ops.ngh_idx(wp.int8(_c[0, direction_idx]), wp.int8(_c[1, direction_idx]), wp.int8(_c[2, direction_idx]))
                 is_valid = wp.bool(False)
-                nval = wp.neon_read_ngh(solid_mask_pn, index, ngh, 0, wp.uint8(0), is_valid)
+                nval = solid_mask_pn.read_ngh(index, ngh, 0, wp.uint8(0), is_valid)
                 if is_valid:
                     if nval == wp.uint8(BC_SOLID):
                         # Found solid neighbor -> boundary cell
@@ -118,59 +118,45 @@ class MultiresMeshMaskerAABBClose(MeshMaskerAABBClose):
                         else:
                             self.write_field(distances_pn, index, direction_idx, self.store_dtype(1.0))
 
-        # Containers
+        # Kernels
 
         # Erode: f_field -> f_field_out
-        @neon.Container.factory(name="Erode")
-        def container_erode(f_field: wp.array3d(dtype=Any), f_field_out: wp.array3d(dtype=Any), level: int):
-            def erode_launcher(loader: neon.Loader):
-                loader.set_mres_grid(f_field.get_grid(), level)
-                f_field_pn = loader.get_mres_read_handle(f_field)
-                f_field_out_pn = loader.get_mres_write_handle(f_field_out)
+        @carbon.kernel(name="Erode")
+        def container_erode(loader: carbon.Loader, f_field: Any, f_field_out: Any, level: int):
+            loader.set_grid(f_field.get_grid(), level=level)
+            f_field_pn = loader.read_stencil(f_field)
+            f_field_out_pn = loader.write(f_field_out)
 
-                @wp.func
-                def erode_kernel(index: Any):
-                    functional_erode_warp(index, f_field_pn, f_field_out_pn)
-
-                loader.declare_kernel(erode_kernel)
-
-            return erode_launcher
+            @loader.compute
+            def erode_kernel(index: Any):
+                functional_erode_warp(index, f_field_pn, f_field_out_pn)
 
         # Dilate: f_field -> f_field_out
-        @neon.Container.factory(name="Dilate")
-        def container_dilate(f_field: wp.array3d(dtype=Any), f_field_out: wp.array3d(dtype=Any), level: int):
-            def dilate_launcher(loader: neon.Loader):
-                loader.set_mres_grid(f_field.get_grid(), level)
-                f_field_pn = loader.get_mres_read_handle(f_field)
-                f_field_out_pn = loader.get_mres_write_handle(f_field_out)
+        @carbon.kernel(name="Dilate")
+        def container_dilate(loader: carbon.Loader, f_field: Any, f_field_out: Any, level: int):
+            loader.set_grid(f_field.get_grid(), level=level)
+            f_field_pn = loader.read_stencil(f_field)
+            f_field_out_pn = loader.write(f_field_out)
 
-                @wp.func
-                def dilate_kernel(index: Any):
-                    functional_dilate_warp(index, f_field_pn, f_field_out_pn)
-
-                loader.declare_kernel(dilate_kernel)
-
-            return dilate_launcher
+            @loader.compute
+            def dilate_kernel(index: Any):
+                functional_dilate_warp(index, f_field_pn, f_field_out_pn)
 
         # Solid mask: voxelize mesh into solid_mask
-        @neon.Container.factory(name="Solid")
-        def container_solid(mesh_id: wp.uint64, solid_mask: wp.array3d(dtype=wp.uint8), level: int):
-            def solid_launcher(loader: neon.Loader):
-                loader.set_mres_grid(solid_mask.get_grid(), level)
-                solid_mask_pn = loader.get_mres_write_handle(solid_mask)
+        @carbon.kernel(name="Solid")
+        def container_solid(loader: carbon.Loader, mesh_id: Any, solid_mask: Any, level: int):
+            loader.set_grid(solid_mask.get_grid(), level=level)
+            solid_mask_pn = loader.read_write(solid_mask)
 
-                @wp.func
-                def solid_kernel(index: Any):
-                    # apply the functional
-                    functional_solid(index, mesh_id, solid_mask_pn, wp.vec3f(0.0, 0.0, 0.0))
+            @loader.compute
+            def solid_kernel(index: Any):
+                # apply the functional
+                functional_solid(index, mesh_id, solid_mask_pn, wp.vec3f(0.0, 0.0, 0.0))
 
-                loader.declare_kernel(solid_kernel)
-
-            return solid_launcher
-
-        # Main AABB container
-        @neon.Container.factory(name="MeshMaskerAABBClose")
+        # Main AABB kernel
+        @carbon.kernel(name="MeshMaskerAABBClose")
         def container(
+            loader: carbon.Loader,
             mesh_id: Any,
             id_number: Any,
             distances: Any,
@@ -178,31 +164,26 @@ class MultiresMeshMaskerAABBClose(MeshMaskerAABBClose):
             missing_mask: Any,
             solid_mask: Any,
             needs_mesh_distance: Any,
-            level: Any,
+            level: int,
         ):
-            def aabb_launcher(loader: neon.Loader):
-                loader.set_mres_grid(bc_mask.get_grid(), level)
-                distances_pn = loader.get_mres_write_handle(distances)
-                bc_mask_pn = loader.get_mres_write_handle(bc_mask)
-                missing_mask_pn = loader.get_mres_write_handle(missing_mask)
-                solid_mask_pn = loader.get_mres_write_handle(solid_mask)
+            loader.set_grid(bc_mask.get_grid(), level=level)
+            distances_pn = loader.read_write(distances)
+            bc_mask_pn = loader.read_write(bc_mask)
+            missing_mask_pn = loader.read_write(missing_mask)
+            solid_mask_pn = loader.read_stencil(solid_mask)
 
-                @wp.func
-                def aabb_kernel(index: Any):
-                    mres_functional_aabb(
-                        index,
-                        mesh_id,
-                        id_number,
-                        distances_pn,
-                        bc_mask_pn,
-                        missing_mask_pn,
-                        solid_mask_pn,
-                        needs_mesh_distance,
-                    )
-
-                loader.declare_kernel(aabb_kernel)
-
-            return aabb_launcher
+            @loader.compute
+            def aabb_kernel(index: Any):
+                mres_functional_aabb(
+                    index,
+                    mesh_id,
+                    id_number,
+                    distances_pn,
+                    bc_mask_pn,
+                    missing_mask_pn,
+                    solid_mask_pn,
+                    needs_mesh_distance,
+                )
 
         container_dict = {
             "container_erode": container_erode,
@@ -227,49 +208,44 @@ class MultiresMeshMaskerAABBClose(MeshMaskerAABBClose):
         missing_mask,
         stream=0,
     ):
-        import neon
-
         # Prepare inputs
         mesh_id, bc_id = self._prepare_kernel_inputs(bc, bc_mask)
 
         grid = bc_mask.get_grid()
-        # Create fields using new_field
-        solid_mask = grid.new_field(cardinality=1, dtype=wp.uint8, memory_type=neon.MemoryType.device())
-        solid_mask_out = grid.new_field(
-            cardinality=1,
-            dtype=wp.uint8,
-            memory_type=neon.MemoryType.device(),
-            # memory_type=neon.MemoryType.host_device()
-        )
+        solid_mask = grid.new_field(1, dtype=wp.uint8)
+        solid_mask_out = grid.new_field(1, dtype=wp.uint8)
+
+        def run(kernel):
+            with kernel as k:
+                k.run(stream)
 
         for level in range(grid.num_levels):
             # Initialize to 0
             solid_mask.fill_run(level=level, value=wp.uint8(0), stream_idx=stream)
             solid_mask_out.fill_run(level=level, value=wp.uint8(0), stream_idx=stream)
 
-            # Launch the neon containers
-            container_solid = self.neon_container_dict["container_solid"](mesh_id, solid_mask, level)
-            container_solid.run(0, container_runtime=neon.Container.ContainerRuntime.neon)
+            run(self.neon_container_dict["container_solid"](mesh_id, solid_mask, level))
 
             for _ in range(self.close_voxels):
-                container_dilate = self.neon_container_dict["container_dilate"](solid_mask, solid_mask_out, level)
-                container_dilate.run(0, container_runtime=neon.Container.ContainerRuntime.neon)
+                run(self.neon_container_dict["container_dilate"](solid_mask, solid_mask_out, level))
                 solid_mask, solid_mask_out = solid_mask_out, solid_mask
 
             if self.close_voxels % 2 > 0:
                 solid_mask, solid_mask_out = solid_mask_out, solid_mask
 
             for _ in range(self.close_voxels):
-                container_erode = self.neon_container_dict["container_erode"](solid_mask_out, solid_mask, level)
-                container_erode.run(0, container_runtime=neon.Container.ContainerRuntime.neon)
+                run(self.neon_container_dict["container_erode"](solid_mask_out, solid_mask, level))
                 solid_mask, solid_mask_out = solid_mask_out, solid_mask
 
             if self.close_voxels % 2 > 0:
                 solid_mask, solid_mask_out = solid_mask_out, solid_mask
 
-            container_aabb = self.neon_container_dict["container_aabb"](
-                mesh_id, bc_id, distances, bc_mask, missing_mask, solid_mask, wp.static(bc.needs_mesh_distance), level
+            run(
+                self.neon_container_dict["container_aabb"](
+                    mesh_id, bc_id, distances, bc_mask, missing_mask, solid_mask, wp.static(bc.needs_mesh_distance), level
+                )
             )
-            container_aabb.run(0, container_runtime=neon.Container.ContainerRuntime.neon)
 
+        solid_mask.delete()
+        solid_mask_out.delete()
         return distances, bc_mask, missing_mask

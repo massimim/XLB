@@ -7,7 +7,7 @@ coefficients via momentum transfer and exports HDF5/XDMF data for
 post-processing.
 """
 
-import neon
+import carbon
 import warp as wp
 import numpy as np
 import time
@@ -409,7 +409,7 @@ grid = multires_grid_factory(
     grid_shape_zip,
     velocity_set=velocity_set,
     sparsity_pattern_list=sparsity_pattern,
-    sparsity_pattern_origins=[neon.Index_3d(*box_origin) for box_origin in level_origins],
+    sparsity_pattern_origins=[carbon.Index_3d(*box_origin) for box_origin in level_origins],
 )
 
 # Calculate num_steps

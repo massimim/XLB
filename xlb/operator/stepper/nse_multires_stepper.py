@@ -1,8 +1,8 @@
 """
 Multi-Resolution Navier-Stokes Stepper for the NEON Backend
 
-This module implements the multi-resolution LBM stepper using Warp kernels on the
-Neon multi-GPU runtime. It uses several programming patterns specific to Warp's
+This module implements the multi-resolution LBM stepper using Warp kernels on
+Carbon's multi-resolution grid (the NEON backend). It uses several programming patterns specific to Warp's
 compile-time code generation model.
 
 Compile-Time Specialization Pattern
@@ -56,7 +56,7 @@ For other uses, we pre-capture attributes at the Python level before defining th
     @wp.func
     def my_kernel(...):
         # Use _c directly — Warp sees it as a closure variable
-        direction = wp.neon_ngh_idx(wp.int8(_c[0, l]), ...)
+        direction = carbon.ops.ngh_idx(wp.int8(_c[0, l]), ...)
 
 Cell Type Constants
 -------------------
@@ -158,8 +158,6 @@ class MultiresIncompressibleNavierStokesStepper(Stepper):
         self.macroscopic = MultiresMacroscopic(self.velocity_set, self.precision_policy, self.compute_backend)
 
     def prepare_fields(self, rho, u, initializer=None):
-        import neon
-
         """Prepare the fields required for the stepper.
 
         Args:
@@ -176,13 +174,8 @@ class MultiresIncompressibleNavierStokesStepper(Stepper):
                 - missing_mask: Mask indicating which populations are missing at boundary nodes
         """
 
-        f_0 = self.grid.create_field(
-            cardinality=self.velocity_set.q, dtype=self.precision_policy.store_precision, neon_memory_type=neon.MemoryType.device()
-        )
-
-        f_1 = self.grid.create_field(
-            cardinality=self.velocity_set.q, dtype=self.precision_policy.store_precision, neon_memory_type=neon.MemoryType.device()
-        )
+        f_0 = self.grid.create_field(cardinality=self.velocity_set.q, dtype=self.precision_policy.store_precision)
+        f_1 = self.grid.create_field(cardinality=self.velocity_set.q, dtype=self.precision_policy.store_precision)
 
         missing_mask = self.grid.create_field(cardinality=self.velocity_set.q, dtype=Precision.UINT8)
         bc_mask = self.grid.create_field(cardinality=1, dtype=Precision.UINT8)
@@ -222,94 +215,78 @@ class MultiresIncompressibleNavierStokesStepper(Stepper):
         bc_mask : field
             Boundary-condition mask used to skip solid voxels.
         """
-        import neon
+        import carbon
 
         lattice_central_index = self.velocity_set.center_index
         num_levels = coalescence_factor.get_grid().num_levels
+        _c = self.velocity_set.c
 
-        @neon.Container.factory(name="sum_kernel_by_level")
-        def sum_kernel_by_level(level):
-            def ll_coalescence_count(loader: neon.Loader):
-                loader.set_mres_grid(coalescence_factor.get_grid(), level)
+        # Each level adds one per finer contribution into its parent level's count.
+        @carbon.kernel(name="sum_kernel_by_level")
+        def sum_kernel_by_level(loader: carbon.Loader, level: int):
+            loader.set_grid(coalescence_factor.get_grid(), level=level)
+            coalescence_factor_pn = loader.write(coalescence_factor, parent=True)
+            bc_mask_pn = loader.read(bc_mask)
 
-                coalescence_factor_pn = loader.get_mres_read_handle(coalescence_factor)
-                bc_mask_pn = loader.get_mres_read_handle(bc_mask)
-
-                _c = self.velocity_set.c
-                _w = self.velocity_set.w
-
-                @wp.func
-                def cl_collide_coarse(index: Any):
-                    _boundary_id = wp.neon_read(bc_mask_pn, index, 0)
-                    if _boundary_id == wp.uint8(BC_SOLID):
-                        return
-                    if not wp.neon_has_child(coalescence_factor_pn, index):
-                        for l in range(self.velocity_set.q):
-                            if level < num_levels - 1:
-                                push_direction = wp.neon_ngh_idx(wp.int8(_c[0, l]), wp.int8(_c[1, l]), wp.int8(_c[2, l]))
-                                val = self.store_dtype(1)
-                                wp.neon_mres_lbm_store_op(coalescence_factor_pn, index, l, push_direction, val)
-
-                loader.declare_kernel(cl_collide_coarse)
-
-            return ll_coalescence_count
-
-        for level in range(num_levels):
-            sum_kernel = sum_kernel_by_level(level)
-            sum_kernel.run(0)
-
-        @neon.Container.factory(name="sum_kernel_by_level")
-        def invert_count(level):
-            def loading(loader: neon.Loader):
-                loader.set_mres_grid(coalescence_factor.get_grid(), level)
-
-                coalescence_factor_pn = loader.get_mres_read_handle(coalescence_factor)
-                bc_mask_pn = loader.get_mres_read_handle(bc_mask)
-
-                _c = self.velocity_set.c
-                _w = self.velocity_set.w
-
-                @wp.func
-                def compute(index: Any):
-                    _boundary_id = wp.neon_read(bc_mask_pn, index, 0)
-                    if _boundary_id == wp.uint8(BC_SOLID):
-                        return
-
-                    if wp.neon_has_child(coalescence_factor_pn, index):
-                        # we are a halo cell so we just exit
-                        return
-
+            @loader.compute
+            def cl_collide_coarse(index: Any):
+                _boundary_id = bc_mask_pn.read(index, 0)
+                if _boundary_id == wp.uint8(BC_SOLID):
+                    return
+                if not coalescence_factor_pn.has_child(index):
                     for l in range(self.velocity_set.q):
-                        if l == lattice_central_index:
-                            continue
+                        push_direction = carbon.ops.ngh_idx(wp.int8(_c[0, l]), wp.int8(_c[1, l]), wp.int8(_c[2, l]))
+                        val = self.store_dtype(1)
+                        coalescence_factor_pn.mres_lbm_store_op(index, l, push_direction, val)
 
-                        pull_direction = wp.neon_ngh_idx(wp.int8(-_c[0, l]), wp.int8(-_c[1, l]), wp.int8(-_c[2, l]))
+        for level in range(num_levels - 1):
+            with sum_kernel_by_level(level) as k:
+                k.run(0)
 
-                        has_ngh_at_same_level = wp.bool(False)
-                        coalescence_factor = self.compute_dtype(
-                            wp.neon_read_ngh(coalescence_factor_pn, index, pull_direction, l, self.store_dtype(0), has_ngh_at_same_level)
-                        )
+        @carbon.kernel(name="invert_count")
+        def invert_count(loader: carbon.Loader, level: int):
+            loader.set_grid(coalescence_factor.get_grid(), level=level)
+            coalescence_factor_ngh = loader.read_stencil(coalescence_factor)
+            coalescence_factor_pn = loader.read_write(coalescence_factor)
+            bc_mask_pn = loader.read(bc_mask)
 
-                        if not wp.neon_has_finer_ngh(coalescence_factor_pn, index, pull_direction):
-                            pass
-                        else:
-                            # Finer neighbour exists in the pull direction (opposite of l).
-                            # Read from the halo sitting on top of that finer neighbour.
-                            if has_ngh_at_same_level:
-                                # Finer ngh in pull direction: YES
-                                # Same-level ngh:              YES
-                                # Compute coalescence factor
-                                if coalescence_factor > self.compute_dtype(0):
-                                    coalescence_factor = self.compute_dtype(1) / (self.compute_dtype(2) * coalescence_factor)
-                                    wp.neon_write(coalescence_factor_pn, index, l, self.store_dtype(coalescence_factor))
+            @loader.compute
+            def compute(index: Any):
+                _boundary_id = bc_mask_pn.read(index, 0)
+                if _boundary_id == wp.uint8(BC_SOLID):
+                    return
 
-                loader.declare_kernel(compute)
+                if coalescence_factor_pn.has_child(index):
+                    # we are a halo cell so we just exit
+                    return
 
-            return loading
+                for l in range(self.velocity_set.q):
+                    if l == lattice_central_index:
+                        continue
+
+                    pull_direction = carbon.ops.ngh_idx(wp.int8(-_c[0, l]), wp.int8(-_c[1, l]), wp.int8(-_c[2, l]))
+
+                    has_ngh_at_same_level = wp.bool(False)
+                    coalescence_factor = self.compute_dtype(
+                        coalescence_factor_ngh.read_ngh(index, pull_direction, l, self.store_dtype(0), has_ngh_at_same_level)
+                    )
+
+                    if not coalescence_factor_pn.has_finer_ngh(index, pull_direction):
+                        pass
+                    else:
+                        # Finer neighbour exists in the pull direction (opposite of l).
+                        # Read from the halo sitting on top of that finer neighbour.
+                        if has_ngh_at_same_level:
+                            # Finer ngh in pull direction: YES
+                            # Same-level ngh:              YES
+                            # Compute coalescence factor
+                            if coalescence_factor > self.compute_dtype(0):
+                                coalescence_factor = self.compute_dtype(1) / (self.compute_dtype(2) * coalescence_factor)
+                                coalescence_factor_pn.write(index, l, self.store_dtype(coalescence_factor))
 
         for level in range(num_levels):
-            sum_kernel = invert_count(level)
-            sum_kernel.run(0)
+            with invert_count(level) as k:
+                k.run(0)
         return
 
     @classmethod
@@ -384,7 +361,9 @@ class MultiresIncompressibleNavierStokesStepper(Stepper):
         return f_1
 
     def _construct_neon(self):
-        import neon
+        import carbon
+
+        cops = carbon.ops
 
         # Pre-capture self attributes that Warp cannot resolve inside @wp.func bodies.
         # Warp rejects `self` as an "Invalid external reference type" when it appears
@@ -404,6 +383,11 @@ class MultiresIncompressibleNavierStokesStepper(Stepper):
         for bc_name, bc_id in bc_to_id.items():
             if bc_name.startswith("ExtrapolationOutflowBC"):
                 extrapolation_outflow_bc_ids.append(bc_id)
+
+        # Kernels write f_0 only to recover BC auxiliary data, and read f_0 neighbours during
+        # collision only for the extrapolation outflow; both decide which handles are declared.
+        recovers_aux = any(bc.needs_aux_recovery for bc in self.boundary_conditions)
+        collide_reads_f0_ngh = any(bc.id in extrapolation_outflow_bc_ids for bc in self.boundary_conditions)
 
         # Factory for apply_bc: generates compile-time specialized variants
         def make_apply_bc(is_post_streaming: bool):
@@ -457,8 +441,8 @@ class MultiresIncompressibleNavierStokesStepper(Stepper):
             _missing_mask = _missing_mask_vec()
             for l in range(self.velocity_set.q):
                 # q-sized vector of pre-streaming populations
-                _f0_thread[l] = self.compute_dtype(wp.neon_read(f0_pn, index, l))
-                _missing_mask[l] = wp.neon_read(missing_mask_pn, index, l)
+                _f0_thread[l] = self.compute_dtype(f0_pn.read(index, l))
+                _missing_mask[l] = missing_mask_pn.read(index, l)
 
             return _f0_thread, _missing_mask
 
@@ -484,12 +468,12 @@ class MultiresIncompressibleNavierStokesStepper(Stepper):
                             # Perform the swapping of data
                             if l == lattice_central_index:
                                 # (i) Recover the values stored in the central index of f_1
-                                _f1_thread = wp.neon_read(f_1_pn, index, l)
-                                wp.neon_write(f_0_pn, index, l, self.store_dtype(_f1_thread))
+                                _f1_thread = f_1_pn.read(index, l)
+                                f_0_pn.write(index, l, self.store_dtype(_f1_thread))
                             elif _missing_mask[l] == wp.uint8(1):
                                 # (ii) Recover the values stored in the missing directions of f_1
-                                _f1_thread = wp.neon_read(f_1_pn, index, _opp_indices[l])
-                                wp.neon_write(f_0_pn, index, _opp_indices[l], self.store_dtype(_f1_thread))
+                                _f1_thread = f_1_pn.read(index, _opp_indices[l])
+                                f_0_pn.write(index, _opp_indices[l], self.store_dtype(_f1_thread))
 
         # Factory for neon_collide_pipeline: generates compile-time specialized variants
         def make_collide_pipeline(do_bc: bool, do_accumulation: bool):
@@ -501,6 +485,7 @@ class MultiresIncompressibleNavierStokesStepper(Stepper):
                 _missing_mask: Any,
                 f_0_pn: Any,
                 f_1_pn: Any,
+                f_0_out: Any,
                 _f_post_stream: Any,
                 omega: Any,
                 num_levels: int,
@@ -515,17 +500,17 @@ class MultiresIncompressibleNavierStokesStepper(Stepper):
                     _f_post_collision = apply_bc_post_collision(
                         index, timestep, _boundary_id, _missing_mask, f_0_pn, f_1_pn, _f_post_stream, _f_post_collision
                     )
-                    neon_apply_aux_recovery_bc(index, _boundary_id, _missing_mask, f_0_pn, f_1_pn)
+                    neon_apply_aux_recovery_bc(index, _boundary_id, _missing_mask, f_0_out, f_1_pn)
 
                 if wp.static(do_accumulation):
                     for l in range(self.velocity_set.q):
-                        push_direction = wp.neon_ngh_idx(wp.int8(_c[0, l]), wp.int8(_c[1, l]), wp.int8(_c[2, l]))
+                        push_direction = cops.ngh_idx(wp.int8(_c[0, l]), wp.int8(_c[1, l]), wp.int8(_c[2, l]))
                         if level < num_levels - 1:
-                            wp.neon_mres_lbm_store_op(accumulation_pn, index, l, push_direction, self.store_dtype(_f_post_collision[l]))
-                        wp.neon_write(f_1_pn, index, l, self.store_dtype(_f_post_collision[l]))
+                            accumulation_pn.mres_lbm_store_op(index, l, push_direction, self.store_dtype(_f_post_collision[l]))
+                        f_1_pn.write(index, l, self.store_dtype(_f_post_collision[l]))
                 else:
                     for l in range(self.velocity_set.q):
-                        wp.neon_write(f_1_pn, index, l, self.store_dtype(_f_post_collision[l]))
+                        f_1_pn.write(index, l, self.store_dtype(_f_post_collision[l]))
 
                 return _f_post_collision
 
@@ -548,19 +533,19 @@ class MultiresIncompressibleNavierStokesStepper(Stepper):
                 if l == lattice_central_index:
                     continue
 
-                pull_direction = wp.neon_ngh_idx(wp.int8(-_c[0, l]), wp.int8(-_c[1, l]), wp.int8(-_c[2, l]))
+                pull_direction = cops.ngh_idx(wp.int8(-_c[0, l]), wp.int8(-_c[1, l]), wp.int8(-_c[2, l]))
 
                 has_ngh_at_same_level = wp.bool(False)
-                accumulated = wp.neon_read_ngh(f_0_pn, index, pull_direction, l, self.store_dtype(0), has_ngh_at_same_level)
+                accumulated = f_0_pn.read_ngh(index, pull_direction, l, self.store_dtype(0), has_ngh_at_same_level)
 
-                if not wp.neon_has_finer_ngh(f_0_pn, index, pull_direction):
+                if not f_0_pn.has_finer_ngh(index, pull_direction):
                     # No finer ngh in the pull direction (opposite of l)
                     if not has_ngh_at_same_level:
                         # No same-level ngh — could we have a coarser-level ngh?
-                        if wp.neon_has_parent(f_0_pn, index):
+                        if f_0_pn.has_parent(index):
                             # Halo cell on top of us (parent exists)
                             has_a_coarser_ngh = wp.bool(False)
-                            exploded_pop = wp.neon_lbm_read_coarser_ngh(f_0_pn, index, pull_direction, l, self.store_dtype(0), has_a_coarser_ngh)
+                            exploded_pop = f_0_pn.lbm_read_coarser_ngh(index, pull_direction, l, self.store_dtype(0), has_a_coarser_ngh)
                             if has_a_coarser_ngh:
                                 # No finer ngh in pull direction, no same-level ngh,
                                 # but a parent (ghost cell) exists with a coarser ngh
@@ -574,138 +559,142 @@ class MultiresIncompressibleNavierStokesStepper(Stepper):
                         # Finer ngh in pull direction: YES
                         # Same-level ngh:              YES
                         # -> Coalescence
-                        coalescence_factor = wp.neon_read(coalescence_factor_pn, index, l)
+                        coalescence_factor = coalescence_factor_pn.read(index, l)
                         accumulated = accumulated * coalescence_factor
                         _f_post_stream[l] = self.compute_dtype(accumulated)
 
             return _f_post_stream
 
-        @neon.Container.factory(name="collide_coarse")
-        def collide_coarse(level: int, f_0_fd: Any, f_1_fd: Any, bc_mask_fd: Any, missing_mask_fd: Any, omega: Any, timestep: int):
+        def declare_collide_coarse(loader, level, f_0_fd, f_1_fd, bc_mask_fd, missing_mask_fd, omega, timestep):
+            """Handles of a coarse collision: f_1 accumulates into its parent level."""
             num_levels = f_0_fd.get_grid().num_levels
+            loader.set_grid(bc_mask_fd.get_grid(), level=level)
+            f_0_pn = loader.read(f_0_fd, stencil=collide_reads_f0_ngh)
+            f_0_out = loader.write(f_0_fd) if recovers_aux else f_0_pn
+            f_1_pn = loader.read_write(f_1_fd, parent=level + 1 < num_levels)
+            bc_mask_pn = loader.read(bc_mask_fd)
+            missing_mask_pn = loader.read(missing_mask_fd)
+            omega = loader.value(omega, dtype=self.compute_dtype)
+            timestep = loader.value(timestep)
+            return num_levels, f_0_pn, f_0_out, f_1_pn, bc_mask_pn, missing_mask_pn, omega, timestep
 
-            def ll(loader: neon.Loader):
-                loader.set_mres_grid(bc_mask_fd.get_grid(), level)
-                if level + 1 < f_0_fd.get_grid().num_levels:
-                    f_0_pn = loader.get_mres_write_handle(f_0_fd, neon.Loader.Operation.stencil_up)
-                    f_1_pn = loader.get_mres_write_handle(f_1_fd, neon.Loader.Operation.stencil_up)
-                else:
-                    f_0_pn = loader.get_mres_read_handle(f_0_fd)
-                    f_1_pn = loader.get_mres_write_handle(f_1_fd)
-                bc_mask_pn = loader.get_mres_read_handle(bc_mask_fd)
-                missing_mask_pn = loader.get_mres_read_handle(missing_mask_fd)
+        @carbon.kernel(name="collide_coarse")
+        def collide_coarse(
+            loader: carbon.Loader, level: int, f_0_fd: Any, f_1_fd: Any, bc_mask_fd: Any, missing_mask_fd: Any, omega: Any, timestep: int
+        ):
+            num_levels, f_0_pn, f_0_out, f_1_pn, bc_mask_pn, missing_mask_pn, omega, timestep = declare_collide_coarse(
+                loader, level, f_0_fd, f_1_fd, bc_mask_fd, missing_mask_fd, omega, timestep
+            )
 
-                @wp.func
-                def device(index: Any):
-                    _boundary_id = wp.neon_read(bc_mask_pn, index, 0)
-                    if _boundary_id == wp.uint8(BC_SOLID):
-                        return
-                    if not wp.neon_has_child(f_0_pn, index):
-                        _f0_thread, _missing_mask = neon_get_thread_data(f_0_pn, missing_mask_pn, index)
-                        collide_bc_accum(
-                            index,
-                            timestep,
-                            _boundary_id,
-                            _missing_mask,
-                            f_0_pn,
-                            f_1_pn,
-                            _f0_thread,
-                            omega,
-                            num_levels,
-                            level,
-                            f_1_pn,
-                        )
-                    else:
-                        for l in range(self.velocity_set.q):
-                            wp.neon_write(f_1_pn, index, l, self.store_dtype(0))
-
-                loader.declare_kernel(device)
-
-            return ll
-
-        @neon.Container.factory(name="SFV_collide_coarse")
-        def SFV_collide_coarse(level: int, f_0_fd: Any, f_1_fd: Any, bc_mask_fd: Any, missing_mask_fd: Any, omega: Any, timestep: int):
-            """Collision on SFV voxels only — no BCs, no multi-resolution accumulation."""
-
-            def ll(loader: neon.Loader):
-                loader.set_mres_grid(bc_mask_fd.get_grid(), level)
-                f_0_pn = loader.get_mres_read_handle(f_0_fd)
-                f_1_pn = loader.get_mres_write_handle(f_1_fd)
-                bc_mask_pn = loader.get_mres_read_handle(bc_mask_fd)
-                missing_mask_pn = loader.get_mres_read_handle(missing_mask_fd)
-
-                @wp.func
-                def device(index: Any):
-                    _boundary_id = wp.neon_read(bc_mask_pn, index, 0)
-                    if _boundary_id != wp.uint8(BC_SFV):
-                        return
+            @loader.compute
+            def device(index: Any):
+                _boundary_id = bc_mask_pn.read(index, 0)
+                if _boundary_id == wp.uint8(BC_SOLID):
+                    return
+                if not f_0_pn.has_child(index):
                     _f0_thread, _missing_mask = neon_get_thread_data(f_0_pn, missing_mask_pn, index)
-                    collide_simple(
+                    collide_bc_accum(
                         index,
-                        0,
+                        timestep,
                         _boundary_id,
                         _missing_mask,
                         f_0_pn,
                         f_1_pn,
+                        f_0_out,
                         _f0_thread,
                         omega,
-                        0,
+                        num_levels,
                         level,
                         f_1_pn,
                     )
-
-                loader.declare_kernel(device)
-
-            return ll
-
-        @neon.Container.factory(name="CFV_collide_coarse")
-        def CFV_collide_coarse(level: int, f_0_fd: Any, f_1_fd: Any, bc_mask_fd: Any, missing_mask_fd: Any, omega: Any, timestep: int):
-            """Collision on CFV voxels only — skips both solid and SFV."""
-            num_levels = f_0_fd.get_grid().num_levels
-
-            def ll(loader: neon.Loader):
-                loader.set_mres_grid(bc_mask_fd.get_grid(), level)
-                if level + 1 < f_0_fd.get_grid().num_levels:
-                    f_0_pn = loader.get_mres_write_handle(f_0_fd, neon.Loader.Operation.stencil_up)
-                    f_1_pn = loader.get_mres_write_handle(f_1_fd, neon.Loader.Operation.stencil_up)
                 else:
-                    f_0_pn = loader.get_mres_read_handle(f_0_fd)
-                    f_1_pn = loader.get_mres_write_handle(f_1_fd)
-                bc_mask_pn = loader.get_mres_read_handle(bc_mask_fd)
-                missing_mask_pn = loader.get_mres_read_handle(missing_mask_fd)
+                    for l in range(self.velocity_set.q):
+                        f_1_pn.write(index, l, self.store_dtype(0))
 
-                @wp.func
-                def device(index: Any):
-                    _boundary_id = wp.neon_read(bc_mask_pn, index, 0)
-                    if _boundary_id == wp.uint8(BC_SOLID):
-                        return
-                    if _boundary_id == wp.uint8(BC_SFV):
-                        return
-                    if not wp.neon_has_child(f_0_pn, index):
-                        _f0_thread, _missing_mask = neon_get_thread_data(f_0_pn, missing_mask_pn, index)
-                        collide_bc_accum(
-                            index,
-                            timestep,
-                            _boundary_id,
-                            _missing_mask,
-                            f_0_pn,
-                            f_1_pn,
-                            _f0_thread,
-                            omega,
-                            num_levels,
-                            level,
-                            f_1_pn,
-                        )
-                    else:
-                        for l in range(self.velocity_set.q):
-                            wp.neon_write(f_1_pn, index, l, self.store_dtype(0))
+        @carbon.kernel(name="SFV_collide_coarse")
+        def SFV_collide_coarse(
+            loader: carbon.Loader, level: int, f_0_fd: Any, f_1_fd: Any, bc_mask_fd: Any, missing_mask_fd: Any, omega: Any, timestep: int
+        ):
+            """Collision on SFV voxels only — no BCs, no multi-resolution accumulation."""
+            loader.set_grid(bc_mask_fd.get_grid(), level=level)
+            f_0_pn = loader.read(f_0_fd)
+            f_1_pn = loader.write(f_1_fd)
+            bc_mask_pn = loader.read(bc_mask_fd)
+            missing_mask_pn = loader.read(missing_mask_fd)
+            omega = loader.value(omega, dtype=self.compute_dtype)
 
-                loader.declare_kernel(device)
+            @loader.compute
+            def device(index: Any):
+                _boundary_id = bc_mask_pn.read(index, 0)
+                if _boundary_id != wp.uint8(BC_SFV):
+                    return
+                _f0_thread, _missing_mask = neon_get_thread_data(f_0_pn, missing_mask_pn, index)
+                collide_simple(
+                    index,
+                    0,
+                    _boundary_id,
+                    _missing_mask,
+                    f_0_pn,
+                    f_1_pn,
+                    f_0_pn,
+                    _f0_thread,
+                    omega,
+                    0,
+                    level,
+                    f_1_pn,
+                )
 
-            return ll
+        @carbon.kernel(name="CFV_collide_coarse")
+        def CFV_collide_coarse(
+            loader: carbon.Loader, level: int, f_0_fd: Any, f_1_fd: Any, bc_mask_fd: Any, missing_mask_fd: Any, omega: Any, timestep: int
+        ):
+            """Collision on CFV voxels only — skips both solid and SFV."""
+            num_levels, f_0_pn, f_0_out, f_1_pn, bc_mask_pn, missing_mask_pn, omega, timestep = declare_collide_coarse(
+                loader, level, f_0_fd, f_1_fd, bc_mask_fd, missing_mask_fd, omega, timestep
+            )
 
-        @neon.Container.factory(name="stream_coarse_step_ABC")
+            @loader.compute
+            def device(index: Any):
+                _boundary_id = bc_mask_pn.read(index, 0)
+                if _boundary_id == wp.uint8(BC_SOLID):
+                    return
+                if _boundary_id == wp.uint8(BC_SFV):
+                    return
+                if not f_0_pn.has_child(index):
+                    _f0_thread, _missing_mask = neon_get_thread_data(f_0_pn, missing_mask_pn, index)
+                    collide_bc_accum(
+                        index,
+                        timestep,
+                        _boundary_id,
+                        _missing_mask,
+                        f_0_pn,
+                        f_1_pn,
+                        f_0_out,
+                        _f0_thread,
+                        omega,
+                        num_levels,
+                        level,
+                        f_1_pn,
+                    )
+                else:
+                    for l in range(self.velocity_set.q):
+                        f_1_pn.write(index, l, self.store_dtype(0))
+
+        def declare_stream_coarse(loader, level, f_0_fd, f_1_fd, bc_mask_fd, missing_mask_fd, coalescence_factor, timestep):
+            """Handles of a coarse stream: f_0 neighbours, and the parent level for explosion."""
+            loader.set_grid(bc_mask_fd.get_grid(), level=level)
+            f_0_pn = loader.read(f_0_fd, stencil=True, parent=level + 1 < f_0_fd.get_grid().num_levels)
+            f_0_out = loader.write(f_0_fd) if recovers_aux else f_0_pn
+            f_1_pn = loader.read_write(f_1_fd)
+            bc_mask_pn = loader.read(bc_mask_fd)
+            missing_mask_pn = loader.read(missing_mask_fd)
+            coalescence_factor_pn = loader.read(coalescence_factor)
+            timestep = loader.value(timestep)
+            return f_0_pn, f_0_out, f_1_pn, bc_mask_pn, missing_mask_pn, coalescence_factor_pn, timestep
+
+        @carbon.kernel(name="stream_coarse_step_ABC")
         def stream_coarse_step_ABC(
+            loader: carbon.Loader,
             level: int,
             f_0_fd: Any,
             f_1_fd: Any,
@@ -714,40 +703,33 @@ class MultiresIncompressibleNavierStokesStepper(Stepper):
             coalescence_factor: Any,
             timestep: int,
         ):
-            def ll(loader: neon.Loader):
-                loader.set_mres_grid(bc_mask_fd.get_grid(), level)
-                f_0_pn = loader.get_mres_read_handle(f_0_fd)
-                f_1_pn = loader.get_mres_write_handle(f_1_fd)
-                bc_mask_pn = loader.get_mres_read_handle(bc_mask_fd)
-                missing_mask_pn = loader.get_mres_read_handle(missing_mask_fd)
-                coalescence_factor_pn = loader.get_mres_read_handle(coalescence_factor)
+            f_0_pn, f_0_out, f_1_pn, bc_mask_pn, missing_mask_pn, coalescence_factor_pn, timestep = declare_stream_coarse(
+                loader, level, f_0_fd, f_1_fd, bc_mask_fd, missing_mask_fd, coalescence_factor, timestep
+            )
 
-                @wp.func
-                def device(index: Any):
-                    _boundary_id = wp.neon_read(bc_mask_pn, index, 0)
-                    if _boundary_id == wp.uint8(BC_SOLID):
-                        return
-                    if wp.neon_has_child(f_0_pn, index):
-                        return
+            @loader.compute
+            def device(index: Any):
+                _boundary_id = bc_mask_pn.read(index, 0)
+                if _boundary_id == wp.uint8(BC_SOLID):
+                    return
+                if f_0_pn.has_child(index):
+                    return
 
-                    _f0_thread, _missing_mask = neon_get_thread_data(f_0_pn, missing_mask_pn, index)
-                    _f_post_collision = _f0_thread
-                    _f_post_stream = neon_stream_explode_coalesce(index, f_0_pn, coalescence_factor_pn)
+                _f0_thread, _missing_mask = neon_get_thread_data(f_0_pn, missing_mask_pn, index)
+                _f_post_collision = _f0_thread
+                _f_post_stream = neon_stream_explode_coalesce(index, f_0_pn, coalescence_factor_pn)
 
-                    _f_post_stream = apply_bc_post_streaming(
-                        index, timestep, _boundary_id, _missing_mask, f_0_pn, f_1_pn, _f_post_collision, _f_post_stream
-                    )
-                    neon_apply_aux_recovery_bc(index, _boundary_id, _missing_mask, f_0_pn, f_1_pn)
+                _f_post_stream = apply_bc_post_streaming(
+                    index, timestep, _boundary_id, _missing_mask, f_0_pn, f_1_pn, _f_post_collision, _f_post_stream
+                )
+                neon_apply_aux_recovery_bc(index, _boundary_id, _missing_mask, f_0_out, f_1_pn)
 
-                    for l in range(self.velocity_set.q):
-                        wp.neon_write(f_1_pn, index, l, self.store_dtype(_f_post_stream[l]))
+                for l in range(self.velocity_set.q):
+                    f_1_pn.write(index, l, self.store_dtype(_f_post_stream[l]))
 
-                loader.declare_kernel(device)
-
-            return ll
-
-        @neon.Container.factory(name="SFV_stream_coarse_step_ABC")
+        @carbon.kernel(name="SFV_stream_coarse_step_ABC")
         def SFV_stream_coarse_step_ABC(
+            loader: carbon.Loader,
             level: int,
             f_0_fd: Any,
             f_1_fd: Any,
@@ -757,43 +739,35 @@ class MultiresIncompressibleNavierStokesStepper(Stepper):
             timestep: int,
         ):
             """Stream on CFV voxels only — skips SFV and solid."""
+            f_0_pn, f_0_out, f_1_pn, bc_mask_pn, missing_mask_pn, coalescence_factor_pn, timestep = declare_stream_coarse(
+                loader, level, f_0_fd, f_1_fd, bc_mask_fd, missing_mask_fd, coalescence_factor, timestep
+            )
 
-            def ll(loader: neon.Loader):
-                loader.set_mres_grid(bc_mask_fd.get_grid(), level)
-                f_0_pn = loader.get_mres_read_handle(f_0_fd)
-                f_1_pn = loader.get_mres_write_handle(f_1_fd)
-                bc_mask_pn = loader.get_mres_read_handle(bc_mask_fd)
-                missing_mask_pn = loader.get_mres_read_handle(missing_mask_fd)
-                coalescence_factor_pn = loader.get_mres_read_handle(coalescence_factor)
+            @loader.compute
+            def device(index: Any):
+                _boundary_id = bc_mask_pn.read(index, 0)
+                if _boundary_id == wp.uint8(BC_SFV):
+                    return
+                if _boundary_id == wp.uint8(BC_SOLID):
+                    return
+                if f_0_pn.has_child(index):
+                    return
 
-                @wp.func
-                def device(index: Any):
-                    _boundary_id = wp.neon_read(bc_mask_pn, index, 0)
-                    if _boundary_id == wp.uint8(BC_SFV):
-                        return
-                    if _boundary_id == wp.uint8(BC_SOLID):
-                        return
-                    if wp.neon_has_child(f_0_pn, index):
-                        return
+                _f0_thread, _missing_mask = neon_get_thread_data(f_0_pn, missing_mask_pn, index)
+                _f_post_collision = _f0_thread
+                _f_post_stream = neon_stream_explode_coalesce(index, f_0_pn, coalescence_factor_pn)
 
-                    _f0_thread, _missing_mask = neon_get_thread_data(f_0_pn, missing_mask_pn, index)
-                    _f_post_collision = _f0_thread
-                    _f_post_stream = neon_stream_explode_coalesce(index, f_0_pn, coalescence_factor_pn)
+                _f_post_stream = apply_bc_post_streaming(
+                    index, timestep, _boundary_id, _missing_mask, f_0_pn, f_1_pn, _f_post_collision, _f_post_stream
+                )
+                neon_apply_aux_recovery_bc(index, _boundary_id, _missing_mask, f_0_out, f_1_pn)
 
-                    _f_post_stream = apply_bc_post_streaming(
-                        index, timestep, _boundary_id, _missing_mask, f_0_pn, f_1_pn, _f_post_collision, _f_post_stream
-                    )
-                    neon_apply_aux_recovery_bc(index, _boundary_id, _missing_mask, f_0_pn, f_1_pn)
+                for l in range(self.velocity_set.q):
+                    f_1_pn.write(index, l, self.store_dtype(_f_post_stream[l]))
 
-                    for l in range(self.velocity_set.q):
-                        wp.neon_write(f_1_pn, index, l, self.store_dtype(_f_post_stream[l]))
-
-                loader.declare_kernel(device)
-
-            return ll
-
-        @neon.Container.factory(name="SFV_reset_bc_mask")
+        @carbon.kernel(name="SFV_reset_bc_mask")
         def SFV_reset_bc_mask(
+            loader: carbon.Loader,
             level: int,
             f_0_fd: Any,
             f_1_fd: Any,
@@ -803,98 +777,67 @@ class MultiresIncompressibleNavierStokesStepper(Stepper):
             """
             Setting the BC type to BC_SFV
             """
+            loader.set_grid(bc_mask_fd.get_grid(), level=level)
+            f_0_pn = loader.read(f_0_fd, stencil=True, parent=level + 1 < f_0_fd.get_grid().num_levels)
+            bc_mask_pn = loader.read_write(bc_mask_fd)
 
-            def ll_stream_coarse(loader: neon.Loader):
-                loader.set_mres_grid(bc_mask_fd.get_grid(), level)
+            @loader.compute
+            def cl_stream_coarse(index: Any):
+                _boundary_id = bc_mask_pn.read(index, 0)
+                if _boundary_id == wp.uint8(BC_SOLID):
+                    return
+                if _boundary_id != 0:
+                    return
 
-                f_0_pn = loader.get_mres_read_handle(f_0_fd)
+                if f_0_pn.has_child(index):
+                    # we are a halo cell so we just exit
+                    return
 
-                bc_mask_pn = loader.get_mres_read_handle(bc_mask_fd)
-                missing_mask_pn = loader.get_mres_read_handle(missing_mask_fd)
+                for l in range(self.velocity_set.q):
+                    if l == lattice_central_index:
+                        continue
 
-                _c = self.velocity_set.c
+                    pull_direction = cops.ngh_idx(wp.int8(-_c[0, l]), wp.int8(-_c[1, l]), wp.int8(-_c[2, l]))
 
-                @wp.func
-                def cl_stream_coarse(index: Any):
-                    _boundary_id = wp.neon_read(bc_mask_pn, index, 0)
-                    if _boundary_id == wp.uint8(BC_SOLID):
-                        return
-                    if _boundary_id != 0:
-                        return
+                    has_ngh_at_same_level = wp.bool(False)
+                    f_0_pn.read_ngh(index, pull_direction, l, self.store_dtype(0), has_ngh_at_same_level)
 
-                    if wp.neon_has_child(f_0_pn, index):
-                        # we are a halo cell so we just exit
-                        return
+                    if not f_0_pn.has_finer_ngh(index, pull_direction):
+                        if not has_ngh_at_same_level:
+                            if f_0_pn.has_parent(index):
+                                has_a_coarser_ngh = wp.bool(False)
+                                f_0_pn.lbm_read_coarser_ngh(index, pull_direction, l, self.store_dtype(0), has_a_coarser_ngh)
+                                if has_a_coarser_ngh:
+                                    # Explosion: not an SFV
+                                    return
+                    else:
+                        if has_ngh_at_same_level:
+                            # Coalescence: not an SFV
+                            return
 
-                    # do stream normally
-                    _missing_mask = _missing_mask_vec()
-                    _f0_thread, _missing_mask = neon_get_thread_data(f_0_pn, missing_mask_pn, index)
-                    _f_post_collision = _f0_thread
-                    _f_post_stream = self.stream.neon_functional(f_0_pn, index)
+                # Voxel is a pure fluid cell with no multi-resolution interactions — mark as SFV
+                bc_mask_pn.write(index, 0, wp.uint8(BC_SFV))
 
-                    for l in range(self.velocity_set.q):
-                        if l == lattice_central_index:
-                            continue
+        @carbon.kernel(name="SFV_stream_coarse_step")
+        def SFV_stream_coarse_step(loader: carbon.Loader, level: int, f_0_fd: Any, f_1_fd: Any, bc_mask_fd: Any, missing_mask_fd: Any):
+            loader.set_grid(bc_mask_fd.get_grid(), level=level)
+            f_0_pn = loader.read_stencil(f_0_fd)
+            f_1_pn = loader.write(f_1_fd)
+            bc_mask_pn = loader.read(bc_mask_fd)
 
-                        pull_direction = wp.neon_ngh_idx(wp.int8(-_c[0, l]), wp.int8(-_c[1, l]), wp.int8(-_c[2, l]))
+            @loader.compute
+            def cl_stream_coarse(index: Any):
+                _boundary_id = bc_mask_pn.read(index, 0)
+                if _boundary_id != wp.uint8(BC_SFV):
+                    return
+                # BC_SFV voxel type:
+                #   - They are not BC voxels
+                #   - They are not on a resolution jump -> they do not do coalescence or explosion
+                #   - They are not mr halo cells
+                _f_post_stream = self.stream.neon_functional(f_0_pn, index)
 
-                        has_ngh_at_same_level = wp.bool(False)
-                        wp.neon_read_ngh(f_0_pn, index, pull_direction, l, self.store_dtype(0), has_ngh_at_same_level)
-
-                        if not wp.neon_has_finer_ngh(f_0_pn, index, pull_direction):
-                            if not has_ngh_at_same_level:
-                                if wp.neon_has_parent(f_0_pn, index):
-                                    has_a_coarser_ngh = wp.bool(False)
-                                    wp.neon_lbm_read_coarser_ngh(f_0_pn, index, pull_direction, l, self.store_dtype(0), has_a_coarser_ngh)
-                                    if has_a_coarser_ngh:
-                                        # Explosion: not an SFV
-                                        return
-                        else:
-                            if has_ngh_at_same_level:
-                                # Coalescence: not an SFV
-                                return
-
-                    # Voxel is a pure fluid cell with no multi-resolution interactions — mark as SFV
-                    wp.neon_write(bc_mask_pn, index, 0, wp.uint8(BC_SFV))
-
-                loader.declare_kernel(cl_stream_coarse)
-
-            return ll_stream_coarse
-
-        @neon.Container.factory(name="SFV_stream_coarse_step")
-        def SFV_stream_coarse_step(level: int, f_0_fd: Any, f_1_fd: Any, bc_mask_fd: Any, missing_mask_fd: Any):
-            def ll_stream_coarse(loader: neon.Loader):
-                loader.set_mres_grid(bc_mask_fd.get_grid(), level)
-
-                f_0_pn = loader.get_mres_read_handle(f_0_fd)
-                f_1_pn = loader.get_mres_write_handle(f_1_fd)
-
-                bc_mask_pn = loader.get_mres_read_handle(bc_mask_fd)
-                missing_mask_pn = loader.get_mres_read_handle(missing_mask_fd)
-
-                _c = self.velocity_set.c
-
-                @wp.func
-                def cl_stream_coarse(index: Any):
-                    _boundary_id = wp.neon_read(bc_mask_pn, index, 0)
-                    if _boundary_id != wp.uint8(BC_SFV):
-                        return
-                    # BC_SFV voxel type:
-                    #   - They are not BC voxels
-                    #   - They are not on a resolution jump -> they do not do coalescence or explosion
-                    #   - They are not mr halo cells
-
-                    _missing_mask = _missing_mask_vec()
-                    _f0_thread, _missing_mask = neon_get_thread_data(f_0_pn, missing_mask_pn, index)
-                    _f_post_collision = _f0_thread
-                    _f_post_stream = self.stream.neon_functional(f_0_pn, index)
-
-                    for l in range(self.velocity_set.q):
-                        wp.neon_write(f_1_pn, index, l, self.store_dtype(_f_post_stream[l]))
-
-                loader.declare_kernel(cl_stream_coarse)
-
-            return ll_stream_coarse
+                for l in range(self.velocity_set.q):
+                    f_1_pn.write(index, l, self.store_dtype(_f_post_stream[l]))
 
         @wp.func
         def neon_stream_finest_with_explosion(
@@ -908,19 +851,17 @@ class MultiresIncompressibleNavierStokesStepper(Stepper):
                 if l == lattice_central_index:
                     continue
 
-                pull_direction = wp.neon_ngh_idx(wp.int8(-_c[0, l]), wp.int8(-_c[1, l]), wp.int8(-_c[2, l]))
+                pull_direction = cops.ngh_idx(wp.int8(-_c[0, l]), wp.int8(-_c[1, l]), wp.int8(-_c[2, l]))
 
                 has_ngh_at_same_level = wp.bool(False)
-                wp.neon_read_ngh(f_0_pn, index, pull_direction, l, self.store_dtype(0), has_ngh_at_same_level)
+                f_0_pn.read_ngh(index, pull_direction, l, self.store_dtype(0), has_ngh_at_same_level)
 
                 if not has_ngh_at_same_level:
                     # No same-level ngh — could we have a coarser-level ngh?
-                    if wp.neon_has_parent(f_0_pn, index):
+                    if f_0_pn.has_parent(index):
                         # Parent exists — try to read the exploded population from the coarser level
                         has_a_coarser_ngh = wp.bool(False)
-                        exploded_pop = wp.neon_lbm_read_coarser_ngh(
-                            explosion_src_pn, index, pull_direction, l, self.store_dtype(0), has_a_coarser_ngh
-                        )
+                        exploded_pop = explosion_src_pn.lbm_read_coarser_ngh(index, pull_direction, l, self.store_dtype(0), has_a_coarser_ngh)
                         if has_a_coarser_ngh:
                             # No finer ngh in pull direction, no same-level ngh,
                             # but a parent (ghost cell) exists with a coarser ngh
@@ -930,8 +871,35 @@ class MultiresIncompressibleNavierStokesStepper(Stepper):
 
             return _f_post_stream
 
-        @neon.Container.factory(name="finest_fused_pull")
+        def declare_finest_fused_pull(loader, level, f_0_fd, f_1_fd, bc_mask_fd, missing_mask_fd, omega, timestep, is_f1_the_explosion_src_field):
+            """Handles of the fused finest step.
+
+            The explosion source is also where the collision accumulates into the parent level.
+            When that is f_0, which this kernel also stencil-reads, a separate read-write handle
+            carries the parent accesses and the auxiliary-data recovery writes.
+            """
+            if level != 0:
+                raise Exception("Only the finest level is supported for now")
+            num_levels = f_0_fd.get_grid().num_levels
+            has_parent = level + 1 < num_levels
+            loader.set_grid(bc_mask_fd.get_grid(), level=level)
+            f_0_pn = loader.read_stencil(f_0_fd)
+            f_1_pn = loader.read_write(f_1_fd, parent=has_parent and is_f1_the_explosion_src_field)
+            if is_f1_the_explosion_src_field:
+                f_0_out = loader.write(f_0_fd) if recovers_aux else f_0_pn
+                explosion_src_pn = f_1_pn
+            else:
+                f_0_out = loader.read_write(f_0_fd, parent=has_parent)
+                explosion_src_pn = f_0_out
+            bc_mask_pn = loader.read(bc_mask_fd)
+            missing_mask_pn = loader.read(missing_mask_fd)
+            omega = loader.value(omega, dtype=self.compute_dtype)
+            timestep = loader.value(timestep)
+            return num_levels, f_0_pn, f_0_out, f_1_pn, explosion_src_pn, bc_mask_pn, missing_mask_pn, omega, timestep
+
+        @carbon.kernel(name="finest_fused_pull")
         def finest_fused_pull(
+            loader: carbon.Loader,
             level: int,
             f_0_fd: Any,
             f_1_fd: Any,
@@ -941,59 +909,45 @@ class MultiresIncompressibleNavierStokesStepper(Stepper):
             timestep: Any,
             is_f1_the_explosion_src_field: bool,
         ):
-            if level != 0:
-                raise Exception("Only the finest level is supported for now")
-            num_levels = f_0_fd.get_grid().num_levels
+            num_levels, f_0_pn, f_0_out, f_1_pn, explosion_src_pn, bc_mask_pn, missing_mask_pn, omega, timestep = declare_finest_fused_pull(
+                loader, level, f_0_fd, f_1_fd, bc_mask_fd, missing_mask_fd, omega, timestep, is_f1_the_explosion_src_field
+            )
+            accumulation_pn = explosion_src_pn
 
-            def ll(loader: neon.Loader):
-                loader.set_mres_grid(bc_mask_fd.get_grid(), level)
-                if level + 1 < f_0_fd.get_grid().num_levels:
-                    f_0_pn = loader.get_mres_write_handle(f_0_fd, neon.Loader.Operation.stencil_up)
-                    f_1_pn = loader.get_mres_write_handle(f_1_fd, neon.Loader.Operation.stencil_up)
-                else:
-                    f_0_pn = loader.get_mres_read_handle(f_0_fd)
-                    f_1_pn = loader.get_mres_write_handle(f_1_fd)
-                bc_mask_pn = loader.get_mres_read_handle(bc_mask_fd)
-                missing_mask_pn = loader.get_mres_read_handle(missing_mask_fd)
-                explosion_src_pn = f_1_pn if is_f1_the_explosion_src_field else f_0_pn
-                accumulation_pn = f_1_pn if is_f1_the_explosion_src_field else f_0_pn
+            @loader.compute
+            def device(index: Any):
+                _boundary_id = bc_mask_pn.read(index, 0)
+                if _boundary_id == wp.uint8(BC_SOLID):
+                    return
+                if f_0_pn.has_child(index):
+                    return
 
-                @wp.func
-                def device(index: Any):
-                    _boundary_id = wp.neon_read(bc_mask_pn, index, 0)
-                    if _boundary_id == wp.uint8(BC_SOLID):
-                        return
-                    if wp.neon_has_child(f_0_pn, index):
-                        return
+                _f0_thread, _missing_mask = neon_get_thread_data(f_0_pn, missing_mask_pn, index)
+                _f_post_collision = _f0_thread
+                _f_post_stream = neon_stream_finest_with_explosion(index, f_0_pn, explosion_src_pn)
 
-                    _f0_thread, _missing_mask = neon_get_thread_data(f_0_pn, missing_mask_pn, index)
-                    _f_post_collision = _f0_thread
-                    _f_post_stream = neon_stream_finest_with_explosion(index, f_0_pn, explosion_src_pn)
+                _f_post_stream = apply_bc_post_streaming(
+                    index, timestep, _boundary_id, _missing_mask, f_0_pn, f_1_pn, _f_post_collision, _f_post_stream
+                )
 
-                    _f_post_stream = apply_bc_post_streaming(
-                        index, timestep, _boundary_id, _missing_mask, f_0_pn, f_1_pn, _f_post_collision, _f_post_stream
-                    )
+                collide_bc_accum(
+                    index,
+                    timestep,
+                    _boundary_id,
+                    _missing_mask,
+                    f_0_pn,
+                    f_1_pn,
+                    f_0_out,
+                    _f_post_stream,
+                    omega,
+                    num_levels,
+                    level,
+                    accumulation_pn,
+                )
 
-                    collide_bc_accum(
-                        index,
-                        timestep,
-                        _boundary_id,
-                        _missing_mask,
-                        f_0_pn,
-                        f_1_pn,
-                        _f_post_stream,
-                        omega,
-                        num_levels,
-                        level,
-                        accumulation_pn,
-                    )
-
-                loader.declare_kernel(device)
-
-            return ll
-
-        @neon.Container.factory(name="CFV_finest_fused_pull")
+        @carbon.kernel(name="CFV_finest_fused_pull")
         def CFV_finest_fused_pull(
+            loader: carbon.Loader,
             level: int,
             f_0_fd: Any,
             f_1_fd: Any,
@@ -1004,96 +958,77 @@ class MultiresIncompressibleNavierStokesStepper(Stepper):
             is_f1_the_explosion_src_field: bool,
         ):
             """Fused stream+collide on CFV voxels at the finest level — skips SFV and solid."""
-            if level != 0:
-                raise Exception("Only the finest level is supported for now")
-            num_levels = f_0_fd.get_grid().num_levels
+            num_levels, f_0_pn, f_0_out, f_1_pn, explosion_src_pn, bc_mask_pn, missing_mask_pn, omega, timestep = declare_finest_fused_pull(
+                loader, level, f_0_fd, f_1_fd, bc_mask_fd, missing_mask_fd, omega, timestep, is_f1_the_explosion_src_field
+            )
+            accumulation_pn = explosion_src_pn
 
-            def ll(loader: neon.Loader):
-                loader.set_mres_grid(bc_mask_fd.get_grid(), level)
-                if level + 1 < f_0_fd.get_grid().num_levels:
-                    f_0_pn = loader.get_mres_write_handle(f_0_fd, neon.Loader.Operation.stencil_up)
-                    f_1_pn = loader.get_mres_write_handle(f_1_fd, neon.Loader.Operation.stencil_up)
-                else:
-                    f_0_pn = loader.get_mres_read_handle(f_0_fd)
-                    f_1_pn = loader.get_mres_write_handle(f_1_fd)
-                bc_mask_pn = loader.get_mres_read_handle(bc_mask_fd)
-                missing_mask_pn = loader.get_mres_read_handle(missing_mask_fd)
-                explosion_src_pn = f_1_pn if is_f1_the_explosion_src_field else f_0_pn
-                accumulation_pn = f_1_pn if is_f1_the_explosion_src_field else f_0_pn
+            @loader.compute
+            def device(index: Any):
+                _boundary_id = bc_mask_pn.read(index, 0)
+                if _boundary_id == wp.uint8(BC_SOLID):
+                    return
+                if _boundary_id == wp.uint8(BC_SFV):
+                    return
+                if f_0_pn.has_child(index):
+                    return
 
-                @wp.func
-                def device(index: Any):
-                    _boundary_id = wp.neon_read(bc_mask_pn, index, 0)
-                    if _boundary_id == wp.uint8(BC_SOLID):
-                        return
-                    if _boundary_id == wp.uint8(BC_SFV):
-                        return
-                    if wp.neon_has_child(f_0_pn, index):
-                        return
+                _f0_thread, _missing_mask = neon_get_thread_data(f_0_pn, missing_mask_pn, index)
+                _f_post_collision = _f0_thread
+                _f_post_stream = neon_stream_finest_with_explosion(index, f_0_pn, explosion_src_pn)
 
-                    _f0_thread, _missing_mask = neon_get_thread_data(f_0_pn, missing_mask_pn, index)
-                    _f_post_collision = _f0_thread
-                    _f_post_stream = neon_stream_finest_with_explosion(index, f_0_pn, explosion_src_pn)
+                _f_post_stream = apply_bc_post_streaming(
+                    index, timestep, _boundary_id, _missing_mask, f_0_pn, f_1_pn, _f_post_collision, _f_post_stream
+                )
 
-                    _f_post_stream = apply_bc_post_streaming(
-                        index, timestep, _boundary_id, _missing_mask, f_0_pn, f_1_pn, _f_post_collision, _f_post_stream
-                    )
+                collide_bc_accum(
+                    index,
+                    timestep,
+                    _boundary_id,
+                    _missing_mask,
+                    f_0_pn,
+                    f_1_pn,
+                    f_0_out,
+                    _f_post_stream,
+                    omega,
+                    num_levels,
+                    level,
+                    accumulation_pn,
+                )
 
-                    collide_bc_accum(
-                        index,
-                        timestep,
-                        _boundary_id,
-                        _missing_mask,
-                        f_0_pn,
-                        f_1_pn,
-                        _f_post_stream,
-                        omega,
-                        num_levels,
-                        level,
-                        accumulation_pn,
-                    )
-
-                loader.declare_kernel(device)
-
-            return ll
-
-        @neon.Container.factory(name="SFV_finest_fused_pull")
-        def SFV_finest_fused_pull(level: int, f_0_fd: Any, f_1_fd: Any, bc_mask_fd: Any, missing_mask_fd: Any, omega: Any):
+        @carbon.kernel(name="SFV_finest_fused_pull")
+        def SFV_finest_fused_pull(loader: carbon.Loader, level: int, f_0_fd: Any, f_1_fd: Any, bc_mask_fd: Any, missing_mask_fd: Any, omega: Any):
             """Fused stream+collide on SFV voxels at the finest level — no BCs, no explosion."""
             if level != 0:
                 raise Exception("Only the finest level is supported for now")
+            loader.set_grid(bc_mask_fd.get_grid(), level=level)
+            f_0_pn = loader.read_stencil(f_0_fd)
+            f_1_pn = loader.write(f_1_fd)
+            bc_mask_pn = loader.read(bc_mask_fd)
+            missing_mask_pn = loader.read(missing_mask_fd)
+            omega = loader.value(omega, dtype=self.compute_dtype)
 
-            def ll(loader: neon.Loader):
-                loader.set_mres_grid(bc_mask_fd.get_grid(), level)
-                f_0_pn = loader.get_mres_read_handle(f_0_fd)
-                f_1_pn = loader.get_mres_write_handle(f_1_fd)
-                bc_mask_pn = loader.get_mres_read_handle(bc_mask_fd)
-                missing_mask_pn = loader.get_mres_read_handle(missing_mask_fd)
-
-                @wp.func
-                def device(index: Any):
-                    _boundary_id = wp.neon_read(bc_mask_pn, index, 0)
-                    if _boundary_id != wp.uint8(BC_SFV):
-                        return
-                    _f0_thread, _missing_mask = neon_get_thread_data(f_0_pn, missing_mask_pn, index)
-                    _f_post_stream = self.stream.neon_functional(f_0_pn, index)
-                    collide_simple(
-                        index,
-                        0,
-                        _boundary_id,
-                        _missing_mask,
-                        f_0_pn,
-                        f_1_pn,
-                        _f_post_stream,
-                        omega,
-                        0,
-                        0,
-                        f_1_pn,
-                    )
-
-                loader.declare_kernel(device)
-
-            return ll
+            @loader.compute
+            def device(index: Any):
+                _boundary_id = bc_mask_pn.read(index, 0)
+                if _boundary_id != wp.uint8(BC_SFV):
+                    return
+                _f0_thread, _missing_mask = neon_get_thread_data(f_0_pn, missing_mask_pn, index)
+                _f_post_stream = self.stream.neon_functional(f_0_pn, index)
+                collide_simple(
+                    index,
+                    0,
+                    _boundary_id,
+                    _missing_mask,
+                    f_0_pn,
+                    f_1_pn,
+                    f_0_pn,
+                    _f_post_stream,
+                    omega,
+                    0,
+                    0,
+                    f_1_pn,
+                )
 
         return None, {
             "collide_coarse": collide_coarse,

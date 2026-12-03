@@ -110,7 +110,7 @@ boundary_conditions = [bc_walls, bc_left, bc_do_nothing, bc_car]
 
 
 # Configure backend options:
-# backend_config = {"occ": neon.SkeletonConfig.OCC.from_string("standard"), "device_list": [0, 1]} if compute_backend == ComputeBackend.NEON else {}
+# backend_config = {"occ": carbon.SkeletonConfig.OCC.from_string("standard"), "device_list": [0, 1]} if compute_backend == ComputeBackend.NEON else {}
 backend_config = {}
 
 # Setup Stepper

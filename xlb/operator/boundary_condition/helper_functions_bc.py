@@ -57,6 +57,16 @@ class HelperFunctionsBC(object):
         _q = self.velocity_set.q
         _opp_indices = self.velocity_set.opp_indices
         _w = self.velocity_set.w
+        # carbon.ops for the Neon (Carbon) helpers. BCs build this helper on the WARP backend and
+        # call it from Neon kernels too, so it cannot depend on self.compute_backend; WARP-only
+        # installs without Carbon never reach the Neon helpers.
+        try:
+            import carbon
+
+            cops = carbon.ops
+        except ImportError:
+            cops = None
+
         _c = self.velocity_set.c
         _c_float = self.velocity_set.c_float
         _qi = self.velocity_set.qi
@@ -109,13 +119,13 @@ class HelperFunctionsBC(object):
             # Get the boundary id and missing mask
             _f_pre = _f_vec()
             _f_post = _f_vec()
-            _boundary_id = wp.neon_read(bc_mask_pn, index, 0)
+            _boundary_id = bc_mask_pn.read(index, 0)
             _missing_mask = _missing_mask_vec()
             for l in range(_q):
                 # q-sized vector of populations
-                _f_pre[l] = compute_dtype(wp.neon_read(f_pre_pn, index, l))
-                _f_post[l] = compute_dtype(wp.neon_read(f_post_pn, index, l))
-                _missing_mask[l] = wp.neon_read(missing_mask_pn, index, l)
+                _f_pre[l] = compute_dtype(f_pre_pn.read(index, l))
+                _f_post[l] = compute_dtype(f_post_pn.read(index, l))
+                _missing_mask[l] = missing_mask_pn.read(index, l)
 
             return _f_pre, _f_post, _boundary_id, _missing_mask
 
@@ -342,10 +352,10 @@ class HelperFunctionsBC(object):
         @wp.func
         def neon_index_to_warp(neon_field_hdl: Any, index: Any):
             # Unpack the global index in Neon at the finest level and convert it to a warp vector
-            cIdx = wp.neon_global_idx(neon_field_hdl, index)
-            gx = wp.neon_get_x(cIdx)
-            gy = wp.neon_get_y(cIdx)
-            gz = wp.neon_get_z(cIdx)
+            cIdx = neon_field_hdl.global_idx(index)
+            gx = cops.get_x(cIdx)
+            gy = cops.get_y(cIdx)
+            gz = cops.get_z(cIdx)
 
             # XLB is flattening the z dimension in 3D, while neon uses the y dimension
             if _d == 2:
@@ -511,35 +521,29 @@ class EncodeAuxiliaryData(Operator):
 
         # Construct the Carbon container
         @carbon.kernel(name="EncodingAuxData_" + str(_id))
-        def aux_data_init_container(
-            f_1: Any,
-            bc_mask: Any,
-            missing_mask: Any,
-        ):
-            def aux_data_init_ll(loader: carbon.Loader):
-                loader.set_grid(f_1.get_grid())
+        def aux_data_init_container(loader: carbon.Loader, f_1: Any, bc_mask: Any, missing_mask: Any):
+            # The helpers are attached after construction, so resolve them when the kernel is built.
+            get_bc_thread_data = self.bc_helper.neon_get_bc_thread_data
+            index_to_warp = self.bc_helper.neon_index_to_warp
+            user_defined_functional = self.user_defined_functional
 
-                f_1_pn = loader.get_write_handle(f_1)
-                bc_mask_pn = loader.get_read_handle(bc_mask)
-                missing_mask_pn = loader.get_read_handle(missing_mask)
+            loader.set_grid(f_1.get_grid())
+            f_1_pn = loader.read_write(f_1)
+            bc_mask_pn = loader.read(bc_mask)
+            missing_mask_pn = loader.read(missing_mask)
 
-                @wp.func
-                def aux_data_init_cl(index: Any):
-                    # read tid data
-                    _, _, _boundary_id, _missing_mask = self.bc_helper.neon_get_bc_thread_data(f_1_pn, f_1_pn, bc_mask_pn, missing_mask_pn, index)
+            @loader.compute
+            def aux_data_init_cl(index: Any):
+                # read tid data
+                _, _, _boundary_id, _missing_mask = get_bc_thread_data(f_1_pn, f_1_pn, bc_mask_pn, missing_mask_pn, index)
 
-                    # Apply the functional
-                    if _boundary_id == _id:
-                        warp_index = self.bc_helper.neon_index_to_warp(f_1_pn, index)
-                        prescribed_values = self.user_defined_functional(warp_index)
+                # Apply the functional
+                if _boundary_id == _id:
+                    warp_index = index_to_warp(f_1_pn, index)
+                    prescribed_values = user_defined_functional(warp_index)
 
-                        # Call the functional
-                        encoder_functional(index, _missing_mask, f_1_pn, prescribed_values)
-
-                # Declare the kernel in the Neon loader
-                loader.declare_kernel(aux_data_init_cl)
-
-            return aux_data_init_ll
+                    # Call the functional
+                    encoder_functional(index, _missing_mask, f_1_pn, prescribed_values)
 
         return functional_dict, aux_data_init_container
 
@@ -587,59 +591,49 @@ class MultiresEncodeAuxiliaryData(EncodeAuxiliaryData):
 
     def _construct_neon(self):
         """
-        Constructs the Neon container for encoding auxiliary data recovery.
+        Constructs the Carbon kernel for encoding auxiliary data recovery.
         """
-        import neon
+        import carbon
 
         # Borrow the functional from the warp implementation
         functional_dict, _ = self._construct_warp()
         encoder_functional = functional_dict["encoder"]
         _id = self.boundary_id
 
-        # Construct the Neon container
-        @neon.Container.factory(name="MultiresEncodingAuxData_" + str(_id))
-        def aux_data_init_container(
-            f_1: Any,
-            bc_mask: Any,
-            missing_mask: Any,
-            level: Any,
-        ):
-            def aux_data_init_ll(loader: neon.Loader):
-                loader.set_mres_grid(f_1.get_grid(), level)
+        @carbon.kernel(name="MultiresEncodingAuxData_" + str(_id))
+        def aux_data_init_container(loader: carbon.Loader, f_1: Any, bc_mask: Any, missing_mask: Any, level: int):
+            # The helpers are attached after construction, so resolve them when the kernel is built.
+            get_bc_thread_data = self.bc_helper.neon_get_bc_thread_data
+            index_to_warp = self.bc_helper.neon_index_to_warp
+            user_defined_functional = self.user_defined_functional
 
-                f_1_pn = loader.get_mres_write_handle(f_1)
-                bc_mask_pn = loader.get_mres_read_handle(bc_mask)
-                missing_mask_pn = loader.get_mres_read_handle(missing_mask)
+            loader.set_grid(f_1.get_grid(), level=level)
+            f_1_pn = loader.read_write(f_1)
+            bc_mask_pn = loader.read(bc_mask)
+            missing_mask_pn = loader.read(missing_mask)
 
-                @wp.func
-                def aux_data_init_cl(index: Any):
-                    # read tid data
-                    _, _, _boundary_id, _missing_mask = self.bc_helper.neon_get_bc_thread_data(f_1_pn, f_1_pn, bc_mask_pn, missing_mask_pn, index)
+            @loader.compute
+            def aux_data_init_cl(index: Any):
+                # read tid data
+                _, _, _boundary_id, _missing_mask = get_bc_thread_data(f_1_pn, f_1_pn, bc_mask_pn, missing_mask_pn, index)
 
-                    # Apply the functional
-                    if _boundary_id == _id:
-                        # IMPORTANT: XLB assumes the user_defined_functional in multi-res
-                        # simulations uses finest-level indices, enabling BCs that span
-                        # multiple levels.
-                        warp_index = self.bc_helper.neon_index_to_warp(f_1_pn, index)
-                        prescribed_values = self.user_defined_functional(warp_index)
+                # Apply the functional
+                if _boundary_id == _id:
+                    # IMPORTANT: XLB assumes the user_defined_functional in multi-res
+                    # simulations uses finest-level indices, enabling BCs that span
+                    # multiple levels.
+                    warp_index = index_to_warp(f_1_pn, index)
+                    prescribed_values = user_defined_functional(warp_index)
 
-                        # Call the functional
-                        encoder_functional(index, _missing_mask, f_1_pn, prescribed_values)
-
-                # Declare the kernel in the Neon loader
-                loader.declare_kernel(aux_data_init_cl)
-
-            return aux_data_init_ll
+                    # Call the functional
+                    encoder_functional(index, _missing_mask, f_1_pn, prescribed_values)
 
         return functional_dict, aux_data_init_container
 
     @Operator.register_backend(ComputeBackend.NEON)
-    def neon_implementation(self, f_1, bc_mask, missing_mask, stream):
-        import neon
-
+    def neon_implementation(self, f_1, bc_mask, missing_mask, stream=0):
         grid = bc_mask.get_grid()
         for level in range(grid.num_levels):
-            c = self.neon_container(f_1, bc_mask, missing_mask, level)
-            c.run(stream, container_runtime=neon.Container.ContainerRuntime.neon)
+            with self.neon_container(f_1, bc_mask, missing_mask, level) as c:
+                c.run(stream)
         return f_1

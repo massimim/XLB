@@ -536,8 +536,8 @@ class IncompressibleNavierStokesStepper(Stepper):
             _missing_mask = _missing_mask_vec()
             for l in range(self.velocity_set.q):
                 # q-sized vector of pre-streaming populations
-                _f0_thread[l] = self.compute_dtype(wp.neon_read(f0_pn, index, l))
-                _missing_mask[l] = wp.neon_read(missing_mask_pn, index, l)
+                _f0_thread[l] = self.compute_dtype(f0_pn.read(index, l))
+                _missing_mask[l] = missing_mask_pn.read(index, l)
 
             return _f0_thread, _missing_mask
 
@@ -563,68 +563,65 @@ class IncompressibleNavierStokesStepper(Stepper):
                             # Perform the swapping of data
                             if l == lattice_central_index:
                                 # (i) Recover the values stored in the central index of f_1
-                                _f1_thread = wp.neon_read(f_1_pn, index, l)
-                                wp.neon_write(f_0_pn, index, l, self.store_dtype(_f1_thread))
+                                _f1_thread = f_1_pn.read(index, l)
+                                f_0_pn.write(index, l, self.store_dtype(_f1_thread))
                             elif _missing_mask[l] == wp.uint8(1):
                                 # (ii) Recover the values stored in the missing directions of f_1
-                                _f1_thread = wp.neon_read(f_1_pn, index, _opp_indices[l])
-                                wp.neon_write(f_0_pn, index, _opp_indices[l], self.store_dtype(_f1_thread))
+                                _f1_thread = f_1_pn.read(index, _opp_indices[l])
+                                f_0_pn.write(index, _opp_indices[l], self.store_dtype(_f1_thread))
+
+        q = self.velocity_set.q
+        store_dtype = self.store_dtype
 
         @carbon.kernel(name="nse_stepper")
-        def container(
-            f_0_fd: Any,
-            f_1_fd: Any,
-            bc_mask_fd: Any,
-            missing_mask_fd: Any,
-            omega: Any,
-            timestep: int,
-        ):
-            def nse_stepper_ll(loader: carbon.Loader):
-                loader.set_grid(bc_mask_fd.get_grid())
+        def container(loader: carbon.Loader, f_0_fd: Any, f_1_fd: Any, bc_mask_fd: Any, missing_mask_fd: Any, omega: Any, timestep: int):
+            # The operators are attached after construction, so resolve them when the kernel is built.
+            stream_functional = self.stream.neon_functional
+            macroscopic_functional = self.macroscopic.neon_functional
+            equilibrium_functional = self.equilibrium.neon_functional
+            collision_functional = self.collision.neon_functional
+            # Auxiliary-data recovery writes f_0 back at the cell itself.
+            recovers_aux = any(bc.needs_aux_recovery for bc in self.boundary_conditions)
 
-                f_0_pn = loader.get_read_handle(
-                    f_0_fd,
-                    operation=carbon.Loader.Operation.stencil,
-                    discretization=carbon.Loader.Discretization.lattice,
-                )
-                bc_mask_pn = loader.get_read_handle(bc_mask_fd)
-                missing_mask_pn = loader.get_read_handle(missing_mask_fd)
+            loader.set_grid(bc_mask_fd.get_grid())
+            # Runtime arguments: neon_launch updates them per step without recompiling.
+            omega = loader.value(omega, dtype=self.compute_dtype)
+            timestep = loader.value(timestep)
+            f_0_pn = loader.read_stencil(f_0_fd)
+            # Writes are local in Carbon, so the recovery writes go through their own handle.
+            f_0_out = loader.write(f_0_fd) if recovers_aux else None
+            bc_mask_pn = loader.read(bc_mask_fd)
+            missing_mask_pn = loader.read(missing_mask_fd)
+            f_1_pn = loader.write(f_1_fd)
 
-                f_1_pn = loader.get_write_handle(f_1_fd)
+            @loader.compute
+            def nse_stepper_cl(index: Any):
+                _boundary_id = bc_mask_pn.read(index, 0)
+                if _boundary_id == wp.uint8(BC_SOLID):
+                    return
+                # Apply streaming
+                _f_post_stream = stream_functional(f_0_pn, index)
 
-                @wp.func
-                def nse_stepper_cl(index: Any):
-                    _boundary_id = wp.neon_read(bc_mask_pn, index, 0)
-                    if _boundary_id == wp.uint8(BC_SOLID):
-                        return
-                    # Apply streaming
-                    _f_post_stream = self.stream.neon_functional(f_0_pn, index)
+                _f0_thread, _missing_mask = neon_get_thread_data(f_0_pn, missing_mask_pn, index)
+                _f_post_collision = _f0_thread
 
-                    _f0_thread, _missing_mask = neon_get_thread_data(f_0_pn, missing_mask_pn, index)
-                    _f_post_collision = _f0_thread
+                # Apply post-streaming boundary conditions
+                _f_post_stream = apply_bc(index, timestep, _boundary_id, _missing_mask, f_0_pn, f_1_pn, _f_post_collision, _f_post_stream, True)
 
-                    # Apply post-streaming boundary conditions
-                    _f_post_stream = apply_bc(index, timestep, _boundary_id, _missing_mask, f_0_pn, f_1_pn, _f_post_collision, _f_post_stream, True)
+                _rho, _u = macroscopic_functional(_f_post_stream)
+                _feq = equilibrium_functional(_rho, _u)
+                _f_post_collision = collision_functional(_f_post_stream, _feq, omega)
 
-                    _rho, _u = self.macroscopic.neon_functional(_f_post_stream)
-                    _feq = self.equilibrium.neon_functional(_rho, _u)
-                    _f_post_collision = self.collision.neon_functional(_f_post_stream, _feq, omega)
+                # Apply post-collision boundary conditions
+                _f_post_collision = apply_bc(index, timestep, _boundary_id, _missing_mask, f_0_pn, f_1_pn, _f_post_stream, _f_post_collision, False)
 
-                    # Apply post-collision boundary conditions
-                    _f_post_collision = apply_bc(
-                        index, timestep, _boundary_id, _missing_mask, f_0_pn, f_1_pn, _f_post_stream, _f_post_collision, False
-                    )
+                # Apply auxiliary recovery for boundary conditions (swapping)
+                if wp.static(recovers_aux):
+                    neon_apply_aux_recovery_bc(index, _boundary_id, _missing_mask, f_0_out, f_1_pn)
 
-                    # Apply auxiliary recovery for boundary conditions (swapping)
-                    neon_apply_aux_recovery_bc(index, _boundary_id, _missing_mask, f_0_pn, f_1_pn)
-
-                    # Store the result in f_1
-                    for l in range(self.velocity_set.q):
-                        wp.neon_write(f_1_pn, index, l, self.store_dtype(_f_post_collision[l]))
-
-                loader.declare_kernel(nse_stepper_cl)
-
-            return nse_stepper_ll
+                # Store the result in f_1
+                for l in range(q):
+                    f_1_pn.write(index, l, store_dtype(_f_post_collision[l]))
 
         return None, container
 
@@ -632,6 +629,12 @@ class IncompressibleNavierStokesStepper(Stepper):
     def neon_launch(self, f_0, f_1, bc_mask, missing_mask, omega, timestep):
         if timestep == 0:
             self.prepare_skeleton(f_0, f_1, bc_mask, missing_mask, omega)
+        kernel = self.sk_kernels[self.sk_iter]
+        if omega != self.sk_omega:
+            for k in self.sk_kernels:
+                k.set(omega=omega)
+            self.sk_omega = omega
+        kernel.set(timestep=timestep)
         self.sk[self.sk_iter].run()
         self.sk_iter = (self.sk_iter + 1) % 2
         return f_0, f_1
@@ -658,7 +661,9 @@ class IncompressibleNavierStokesStepper(Stepper):
         for key in self.neon_skeleton:
             self.neon_skeleton[key]["app"] = [self.neon_skeleton[key]["container"]]
             self.neon_skeleton[key]["skeleton"] = carbon.Skeleton(system)
-            self.neon_skeleton[key]["skeleton"].sequence(name="nse_stepper", containers=self.neon_skeleton[key]["app"], occ=occ)
+            self.neon_skeleton[key]["skeleton"].sequence(name="nse_stepper", kernels=self.neon_skeleton[key]["app"], occ=occ)
 
         self.sk = [self.neon_skeleton["odd"]["skeleton"], self.neon_skeleton["even"]["skeleton"]]
+        self.sk_kernels = [self.neon_skeleton["odd"]["container"], self.neon_skeleton["even"]["container"]]
+        self.sk_omega = omega
         self.sk_iter = 0

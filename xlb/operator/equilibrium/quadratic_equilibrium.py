@@ -113,32 +113,23 @@ class QuadraticEquilibrium(Equilibrium):
         _u_vec = wp.types.vector(length=self.velocity_set.d, dtype=self.compute_dtype)
 
         @carbon.kernel(name="QuadraticEquilibrium")
-        def container(
-            rho: Any,
-            u: Any,
-            f: Any,
-        ):
-            def quadratic_equilibrium_ll(loader: carbon.Loader):
-                loader.set_grid(rho.get_grid())
-                rho_pn = loader.get_read_handle(rho)
-                u_pn = loader.get_read_handle(u)
-                f_pn = loader.get_write_handle(f)
+        def container(loader: carbon.Loader, rho: Any, u: Any, f: Any):
+            loader.set_grid(rho.get_grid())
+            rho_pn = loader.read(rho)
+            u_pn = loader.read(u)
+            f_pn = loader.write(f)
 
-                @wp.func
-                def quadratic_equilibrium_cl(index: Any):
-                    _u = _u_vec()
-                    for d in range(self.velocity_set.d):
-                        _u[d] = self.compute_dtype(wp.neon_read(u_pn, index, d))
-                    _rho = self.compute_dtype(wp.neon_read(rho_pn, index, 0))
-                    feq = functional(_rho, _u)
+            @loader.compute
+            def quadratic_equilibrium_cl(index: Any):
+                _u = _u_vec()
+                for d in range(self.velocity_set.d):
+                    _u[d] = self.compute_dtype(u_pn.read(index, d))
+                _rho = self.compute_dtype(rho_pn.read(index, 0))
+                feq = functional(_rho, _u)
 
-                    # Set the output
-                    for l in range(self.velocity_set.q):
-                        wp.neon_write(f_pn, index, l, self.store_dtype(feq[l]))
-
-                loader.declare_kernel(quadratic_equilibrium_cl)
-
-            return quadratic_equilibrium_ll
+                # Set the output
+                for l in range(self.velocity_set.q):
+                    f_pn.write(index, l, self.store_dtype(feq[l]))
 
         return functional, container
 

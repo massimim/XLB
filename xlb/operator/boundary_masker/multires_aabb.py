@@ -20,11 +20,11 @@ class MultiresMeshMaskerAABB(MeshMaskerAABB):
     Suitable for scenarios where fast, approximate boundary detection is sufficient.
     TODO@Hesam:
     Right now, we cannot properly mask a mesh file if it lives on any level other than the finest. This issue can be easily solved by adding
-           gx = wp.neon_get_x(cIdx) // 2 ** level
-           gy = wp.neon_get_y(cIdx) // 2 ** level
-           gz = wp.neon_get_z(cIdx) // 2 ** level
+           gx = carbon.ops.get_x(cIdx) // 2 ** level
+           gy = carbon.ops.get_y(cIdx) // 2 ** level
+           gz = carbon.ops.get_z(cIdx) // 2 ** level
     to the "neon_index_to_warp" and subsequently add "level" to the arguments of "index_to_position_neon", "get_pull_index_neon" and
-    "is_in_bc_indices_neon". In order to extract "level" from the "neon_field_hdl" we can use the function wp.neon_level(neon_field_hdl).
+    "is_in_bc_indices_neon". The Carbon Mgrid partition behind "neon_field_hdl" stores its level.
     """
 
     def __init__(
@@ -39,43 +39,39 @@ class MultiresMeshMaskerAABB(MeshMaskerAABB):
             raise NotImplementedError(f"Operator {self.__class__.__name__} not supported in {self.compute_backend} backend.")
 
     def _construct_neon(self):
-        import neon
+        import carbon
 
         # Use the warp functional for the NEON backend
         functional, _ = self._construct_warp()
 
-        @neon.Container.factory(name="MeshMaskerAABB")
+        @carbon.kernel(name="MeshMaskerAABB")
         def container(
+            loader: carbon.Loader,
             mesh_id: Any,
             id_number: Any,
             distances: Any,
             bc_mask: Any,
             missing_mask: Any,
             needs_mesh_distance: Any,
-            level: Any,
+            level: int,
         ):
-            def aabb_launcher(loader: neon.Loader):
-                loader.set_mres_grid(bc_mask.get_grid(), level)
-                distances_pn = loader.get_mres_write_handle(distances)
-                bc_mask_pn = loader.get_mres_write_handle(bc_mask)
-                missing_mask_pn = loader.get_mres_write_handle(missing_mask)
+            loader.set_grid(bc_mask.get_grid(), level=level)
+            distances_pn = loader.read_write(distances)
+            bc_mask_pn = loader.read_write(bc_mask)
+            missing_mask_pn = loader.read_write(missing_mask)
 
-                @wp.func
-                def aabb_kernel(index: Any):
-                    # apply the functional
-                    functional(
-                        index,
-                        mesh_id,
-                        id_number,
-                        distances_pn,
-                        bc_mask_pn,
-                        missing_mask_pn,
-                        needs_mesh_distance,
-                    )
-
-                loader.declare_kernel(aabb_kernel)
-
-            return aabb_launcher
+            @loader.compute
+            def aabb_kernel(index: Any):
+                # apply the functional
+                functional(
+                    index,
+                    mesh_id,
+                    id_number,
+                    distances_pn,
+                    bc_mask_pn,
+                    missing_mask_pn,
+                    needs_mesh_distance,
+                )
 
         return functional, container
 
@@ -88,14 +84,11 @@ class MultiresMeshMaskerAABB(MeshMaskerAABB):
         missing_mask,
         stream=0,
     ):
-        import neon
-
         # Prepare inputs
         mesh_id, bc_id = self._prepare_kernel_inputs(bc, bc_mask)
 
         grid = bc_mask.get_grid()
         for level in range(grid.num_levels):
-            # Launch the neon container
-            c = self.neon_container(mesh_id, bc_id, distances, bc_mask, missing_mask, wp.static(bc.needs_mesh_distance), level)
-            c.run(stream, container_runtime=neon.Container.ContainerRuntime.neon)
+            with self.neon_container(mesh_id, bc_id, distances, bc_mask, missing_mask, wp.static(bc.needs_mesh_distance), level) as c:
+                c.run(stream)
         return distances, bc_mask, missing_mask

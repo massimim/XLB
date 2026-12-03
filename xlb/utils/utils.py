@@ -380,8 +380,9 @@ class ToJAX(object):
         self.compute_backend = DefaultConfig.default_backend
         self.velocity_set = DefaultConfig.velocity_set
         if store_precision is None:
-            self.store_precision = DefaultConfig.default_precision_policy.store_precision
-            self.store_dtype = DefaultConfig.default_precision_policy.store_precision.wp_dtype
+            store_precision = DefaultConfig.default_precision_policy.store_precision
+        self.store_precision = store_precision
+        self.store_dtype = store_precision.wp_dtype
 
         if self.compute_backend == ComputeBackend.NEON:
             # Allocate warp fields for copying neon fields
@@ -395,38 +396,42 @@ class ToJAX(object):
         import carbon
         from typing import Any
 
-        assert neon_field.get_grid().name == "dGrid", "to_warp only supports dense grids"
+        assert neon_field.get_grid().name == "Dense", "to_warp only supports dense grids"
         _d = self.velocity_set.d
 
-        @carbon.kernel("to_warp")
-        def container(src_field: Any, dst_field: Any, cardinality: wp.int32):
-            def loading_step(loader: carbon.Loader):
-                loader.set_grid(src_field.get_grid())
-                src_pn = loader.get_read_handle(src_field)
+        @carbon.kernel(name="to_warp")
+        def container(loader: carbon.Loader, src_field: Any, dst_field: Any, cardinality: wp.int32):
+            loader.set_grid(src_field.get_grid())
+            src_pn = loader.read(src_field)
+            dst = loader.array(dst_field)
 
-                @wp.func
-                def cloning(gridIdx: Any):
-                    cIdx = wp.neon_global_idx(src_pn, gridIdx)
-                    gx = wp.neon_get_x(cIdx)
-                    gy = wp.neon_get_y(cIdx)
-                    gz = wp.neon_get_z(cIdx)
+            @loader.compute
+            def cloning(gridIdx: Any):
+                cIdx = src_pn.global_idx(gridIdx)
+                gx = carbon.ops.get_x(cIdx)
+                gy = carbon.ops.get_y(cIdx)
+                gz = carbon.ops.get_z(cIdx)
 
-                    # XLB is flattening the z dimension in 3D, while neon uses the y dimension
-                    if _d == 2:
-                        gy, gz = gz, gy
+                # XLB is flattening the z dimension in 3D, while neon uses the y dimension
+                if _d == 2:
+                    gy, gz = gz, gy
 
-                    for card in range(cardinality):
-                        value = wp.neon_read(src_pn, gridIdx, card)
-                        dst_field[card, gx, gy, gz] = value
+                for card in range(cardinality):
+                    dst[card, gx, gy, gz] = src_pn.read(gridIdx, card)
 
-                loader.declare_kernel(cloning)
-
-            return loading_step
-
-        cardinality = neon_field.cardinality
-        c = container(neon_field, self.warp_field, cardinality)
+        # Each GPU writes the cells it owns into its own zeroed copy; every cell is owned by
+        # exactly one GPU, so summing the copies assembles the field exactly.
+        system = neon_field.get_grid().system
+        devices = [system.get_device_name(g) for g in range(system.get_num_devices())]
+        in_place = devices == [str(self.warp_field.device)]
+        dst = self.warp_field if in_place else [wp.zeros_like(self.warp_field, device=d) for d in devices]
+        wp.synchronize()
+        c = container(neon_field, dst, neon_field.components)
         c.run(0)
         wp.synchronize()
+        c.delete()
+        if not in_place:
+            self.warp_field.assign(sum(d.numpy() for d in dst))
         return self.warp_field
 
     def __call__(self, field):
@@ -438,8 +443,8 @@ class ToJAX(object):
         elif self.compute_backend == ComputeBackend.WARP:
             return warp_array_to_jax(field)
         elif self.compute_backend == ComputeBackend.NEON:
-            assert field.cardinality == self.field_cardinality, (
-                f"Field cardinality mismatch! Expected {self.field_cardinality}, got {field.cardinality}!"
+            assert field.components == self.field_cardinality, (
+                f"Field cardinality mismatch! Expected {self.field_cardinality}, got {field.components}!"
             )
             return warp_array_to_jax(self.copy_neon_to_warp(field))
 
