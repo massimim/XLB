@@ -83,6 +83,27 @@ class ForceCorrectedVelocity(Operator):
         )
         return u
 
+    def _construct_neon(self):
+        import carbon
+
+        functional, _ = self._construct_warp()
+        _d = self.velocity_set.d
+
+        @carbon.kernel(name="force_corrected_velocity")
+        def container(loader: carbon.Loader, u_field: Any, force_field: Any):
+            loader.set_grid(u_field.get_grid())
+            u = loader.read_write(u_field)
+            force = loader.read(force_field)
+
+            @loader.compute
+            def force_corrected_velocity_cl(index: Any):
+                for d in range(_d):
+                    _u = functional(self.compute_dtype(u.read(index, d)), self.compute_dtype(force.read(index, d)))
+                    u.write(index, d, self.store_dtype(_u))
+
+        return functional, container
+
     @Operator.register_backend(ComputeBackend.NEON)
     def neon_implementation(self, u, force):
-        raise NotImplementedError("This feature is not implemented in XLB with the NEON backend yet.")
+        self._neon_kernel(u, force).run(0)
+        return u

@@ -222,7 +222,46 @@ class ScalarOutflowBC(BoundaryCondition):
         return f_post
 
     def _construct_neon(self):
-        functional, _ = self._construct_warp()
+        import carbon
+
+        # Same scheme as the Warp functional, but f_0 is a Carbon partition: the upstream
+        # population is a neighbour read, which returns 0 outside the domain where Warp
+        # wraps periodically. The two only differ at outlet nodes whose pull leaves the
+        # domain sideways, i.e. on the edges of the outlet face.
+        _c = self.velocity_set.c
+        _u_conv = self.compute_dtype(self.u_conv)
+        _zero = self.compute_dtype(0.0)
+        _one = self.compute_dtype(1.0)
+        _upstream = [0, 0, 0]
+        _upstream[self.flow_direction] = -1
+        _e0, _e1, _e2 = _upstream
+
+        @wp.func
+        def functional(
+            index: Any,
+            timestep: Any,
+            missing_mask: Any,
+            f_0: Any,
+            f_1: Any,
+            f_pre: Any,
+            f_post: Any,
+        ):
+            # Post-streaming values are only modified at missing directions
+            _f = f_post
+            for l in range(self.velocity_set.q):
+                if missing_mask[l] == wp.uint8(1):
+                    if _u_conv > _zero:
+                        # Pre-streaming population one link behind the upstream neighbour
+                        ngh = carbon.ops.ngh_idx(wp.int8(_e0 - _c[0, l]), wp.int8(_e1 - _c[1, l]), wp.int8(_e2 - _c[2, l]))
+                        unused_is_valid = wp.bool(False)
+                        _f_upstream = self.compute_dtype(f_0.read_ngh(index, ngh, l, self.store_dtype(0), unused_is_valid))
+                        _f[l] = (f_pre[l] + _u_conv * _f_upstream) / (_one + _u_conv)
+                    else:
+                        # Zeroth-order extrapolation: keep the pre-streaming population
+                        _f[l] = f_pre[l]
+
+            return _f
+
         return functional, None
 
     @Operator.register_backend(ComputeBackend.NEON)

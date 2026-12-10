@@ -217,6 +217,25 @@ class Operator:
         """
         return None, None
 
+    def _neon_kernel(self, *fields):
+        """The Carbon kernel of ``neon_container`` bound to *fields*, built once per distinct set.
+
+        Building a Carbon kernel reloads its module on every GPU, which is too slow for an
+        operator called every step. The cache keeps the fields alive so their ids stay unique,
+        and evicts the oldest kernel beyond a few sets so that callers passing new fields
+        on every call do not hold them all.
+        """
+        cache = self.__dict__.setdefault("_neon_kernel_cache", {})
+        key = tuple(id(f) for f in fields)
+        entry = cache.get(key)
+        if entry is None:
+            if len(cache) >= 8:
+                _, oldest_kernel = cache.pop(next(iter(cache)))
+                oldest_kernel.delete()
+            entry = (fields, self.neon_container(*fields))
+            cache[key] = entry
+        return entry[1]
+
     def _construct_read_write_functions(self):
         """Build backend-specific ``read_field`` / ``write_field`` helpers.
 

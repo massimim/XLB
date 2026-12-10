@@ -61,10 +61,28 @@ class ZeroMoment(Operator):
         return rho
 
     def _construct_neon(self):
+        import carbon
+
         functional, _ = self._construct_warp()
-        return functional, None
+        _f_vec = wp.types.vector(length=self.velocity_set.q, dtype=self.compute_dtype)
+        _q = self.velocity_set.q
+
+        @carbon.kernel(name="zero_moment")
+        def container(loader: carbon.Loader, f_field: Any, rho_field: Any):
+            loader.set_grid(f_field.get_grid())
+            f = loader.read(f_field)
+            rho = loader.write(rho_field)
+
+            @loader.compute
+            def zero_moment_cl(index: Any):
+                _f = _f_vec()
+                for l in range(_q):
+                    _f[l] = self.compute_dtype(f.read(index, l))
+                rho.write(index, 0, self.store_dtype(functional(_f)))
+
+        return functional, container
 
     @Operator.register_backend(ComputeBackend.NEON)
     def neon_implementation(self, f, rho):
-        # raise exception as this feature is not implemented yet
-        raise NotImplementedError("This feature is not implemented in XLB with the NEON backend yet.")
+        self._neon_kernel(f, rho).run(0)
+        return rho

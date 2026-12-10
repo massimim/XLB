@@ -113,11 +113,34 @@ class LinearEquilibrium(Equilibrium):
         return g
 
     def _construct_neon(self):
+        import carbon
+
         # Use the warp functional for the NEON backend
         functional, _ = self._construct_warp()
-        return functional, None
+        _u_vec = wp.types.vector(length=self.velocity_set.d, dtype=self.compute_dtype)
+        _d = self.velocity_set.d
+        _q = self.velocity_set.q
+
+        @carbon.kernel(name="linear_equilibrium")
+        def container(loader: carbon.Loader, phi_field: Any, u_field: Any, g_field: Any):
+            loader.set_grid(g_field.get_grid())
+            phi = loader.read(phi_field)
+            u = loader.read(u_field)
+            g = loader.write(g_field)
+
+            @loader.compute
+            def linear_equilibrium_cl(index: Any):
+                _u = _u_vec()
+                for d in range(_d):
+                    _u[d] = self.compute_dtype(u.read(index, d))
+                _phi = self.compute_dtype(phi.read(index, 0))
+                geq = functional(_phi, _u)
+                for l in range(_q):
+                    g.write(index, l, self.store_dtype(geq[l]))
+
+        return functional, container
 
     @Operator.register_backend(ComputeBackend.NEON)
     def neon_implementation(self, phi, u, g):
-        # raise exception as this feature is not implemented yet
-        raise NotImplementedError("This feature is not implemented in XLB with the NEON backend yet.")
+        self._neon_kernel(phi, u, g).run(0)
+        return g

@@ -121,7 +121,8 @@ class ScalarNeumannBC(BoundaryCondition):
         # Set local constants
         _opp_indices = self.velocity_set.opp_indices
         _w = self.velocity_set.w
-        _inv_cs2 = self.velocity_set.inv_cs2
+        # On NEON the velocity-set constants are NumPy float64, not Warp constants
+        _inv_cs2 = self.compute_dtype(self.velocity_set.inv_cs2)
         _flux = self.compute_dtype(self.flux)
 
         # Construct the functional for this BC

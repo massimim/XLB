@@ -109,6 +109,27 @@ class BoussinesqForce(Operator):
         )
         return force
 
+    def _construct_neon(self):
+        import carbon
+
+        functional, _ = self._construct_warp()
+        _d = self.velocity_set.d
+
+        @carbon.kernel(name="boussinesq_force")
+        def container(loader: carbon.Loader, phi_field: Any, force_field: Any):
+            loader.set_grid(phi_field.get_grid())
+            phi = loader.read(phi_field)
+            force = loader.write(force_field)
+
+            @loader.compute
+            def boussinesq_force_cl(index: Any):
+                _force = functional(self.compute_dtype(phi.read(index, 0)))
+                for d in range(_d):
+                    force.write(index, d, self.store_dtype(_force[d]))
+
+        return functional, container
+
     @Operator.register_backend(ComputeBackend.NEON)
     def neon_implementation(self, phi, force):
-        raise NotImplementedError("This feature is not implemented in XLB with the NEON backend yet.")
+        self._neon_kernel(phi, force).run(0)
+        return force

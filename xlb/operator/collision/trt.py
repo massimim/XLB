@@ -107,6 +107,11 @@ class TRT(Collision):
         )
         return fout
 
+    def _construct_neon(self):
+        # The NEON steppers call the Warp functional from their Carbon kernels
+        functional, _ = self._construct_warp()
+        return functional, None
+
 
 def trt_omega_plus(omega_minus, magic=0.25):
     r"""Even TRT rate that goes with a given odd rate for a magic parameter :math:`\Lambda`.

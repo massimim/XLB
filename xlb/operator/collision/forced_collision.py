@@ -43,7 +43,9 @@ class ForcedCollision(Collision):
         super().__init__()
 
         assert forcing_scheme == "exact_difference", NotImplementedError(f"Force model {forcing_scheme} not implemented!")
-        assert force_vector.shape[0] == self.velocity_set.d, "Check the dimensions of the input force!"
+        # Carbon (NEON) force fields have no shape; the stepper checks their grid instead
+        if hasattr(force_vector, "shape"):
+            assert force_vector.shape[0] == self.velocity_set.d, "Check the dimensions of the input force!"
         self.force_vector = force_vector
         if forcing_scheme == "exact_difference":
             self.forcing_operator = ExactDifference(force_vector)
@@ -141,5 +143,15 @@ class ForcedCollision(Collision):
             rho, u = self.macroscopic.neon_functional(fout)
             fout = self.forcing_operator.neon_functional(fout, feq, rho, u)
             return fout
+
+        # Same collision with the force of the node supplied explicitly (see ExactDifference)
+        @wp.func
+        def functional_with_force(f: Any, feq: Any, omega: Any, force: Any):
+            fout = self.collision_operator.neon_functional(f, feq, omega)
+            rho, u = self.macroscopic.neon_functional(fout)
+            fout = self.forcing_operator.warp_functional_with_force(fout, feq, rho, u, force)
+            return fout
+
+        self.neon_functional_with_force = functional_with_force
 
         return functional, None

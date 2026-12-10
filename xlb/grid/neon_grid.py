@@ -128,6 +128,68 @@ class NeonGrid(Grid):
             field.fill_run(value=fill_value, stream_idx=0)
         return field
 
+    def field_from_numpy(self, array, field=None, dtype=None):
+        """Copy a host array into a field of this grid.
+
+        Parameters
+        ----------
+        array : array-like
+            Either a ``(c, nx, ny, nz)`` field (``(c, nx, ny)`` in 2-D), or a ``(c,)`` vector
+            that is broadcast to every cell.
+        field : carbon.DenseField, optional
+            Destination field with ``c`` components; allocated when omitted.
+        dtype : Precision, optional
+            Precision of a newly allocated field. Defaults to the store precision.
+
+        Returns
+        -------
+        carbon.DenseField
+            The destination field.
+        """
+        import numpy as np
+        import warp as wp
+        from typing import Any
+
+        values = np.asarray(array, dtype=np.float64)
+        cardinality = values.shape[0]
+        if field is None:
+            field = self.create_field(cardinality=cardinality, dtype=dtype)
+        if field.components != cardinality:
+            raise ValueError(f"array has {cardinality} components, the field has {field.components}")
+
+        dims = (self.dim.x, self.dim.y, self.dim.z)
+        if values.ndim == 1:
+            values = np.broadcast_to(values.reshape((-1, 1, 1, 1)), (cardinality, *dims))
+        elif values.ndim == 3 and len(self.shape) == 2:
+            # 2-D fields live in the x-z plane of the Carbon grid
+            values = values[:, :, np.newaxis, :]
+        if values.shape != (cardinality, *dims):
+            raise ValueError(f"array has shape {np.shape(array)}, expected ({cardinality}, {', '.join(map(str, self.shape))}) or ({cardinality},)")
+
+        @carbon.kernel(name="field_from_warp")
+        def container(loader: carbon.Loader, dst_field: Any, src_arrays: Any):
+            loader.set_grid(dst_field.get_grid())
+            dst = loader.write(dst_field)
+            src = loader.array(src_arrays)
+
+            @loader.compute
+            def field_from_warp_cl(gridIdx: Any):
+                cIdx = dst.global_idx(gridIdx)
+                gx = carbon.ops.get_x(cIdx)
+                gy = carbon.ops.get_y(cIdx)
+                gz = carbon.ops.get_z(cIdx)
+                for card in range(cardinality):
+                    dst.write(gridIdx, card, src[card, gx, gy, gz])
+
+        # Every GPU reads the cells it owns from its own full copy of the array
+        host = np.ascontiguousarray(values, dtype=wp.dtype_to_numpy(field.dtype))
+        src = [wp.array(host, dtype=field.dtype, device=self.bk.get_device_name(g)) for g in range(self.bk.get_num_devices())]
+        wp.synchronize()
+        c = container(field, src)
+        c.run(0)
+        c.delete()
+        return field
+
     def get_neon_backend(self):
         """Return the underlying ``carbon.System`` instance (public name: neon backend)."""
         return self.bk
