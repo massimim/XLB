@@ -33,8 +33,10 @@ this exact case:
      flags a lattice direction as missing wherever nothing streams in from outside the
      domain; on the domain's end faces the streamwise direction is legitimately missing
      for that reason. A wall that also owns that edge bounces the streamwise direction
-     back too, reflecting the domain's own through-flow. Walls are therefore built with
-     `remove_edges=True`; the inlet and outlet take the full face.
+     back too, reflecting the domain's own through-flow. The inlet and outlet therefore
+     take the full face, and the walls every other boundary node, including the four
+     streamwise edges where two walls meet (`remove_edges=True` would leave those without
+     a boundary condition: periodic on JAX and Warp, but reading zero on NEON).
   3. The flow's ExtrapolationOutflowBC does not leave a physically meaningful macroscopic
      velocity on the outlet face -- recovering u there gives a value close to zero
      regardless of the real flow speed one cell upstream, because those populations are
@@ -45,7 +47,8 @@ this exact case:
      neighbour plane) by the transform of the AdvectionCoupling, before the temperature
      sees it.
 
-Run directly to execute a short simulation and write periodic VTK/PNG snapshots.
+Runs on JAX, Warp and NEON. Run directly to execute a short simulation and write periodic
+VTK/PNG snapshots.
 """
 
 from typing import Any
@@ -135,6 +138,7 @@ class FlowPastSphereThermal3D:
             print(" (below the monotonicity limit)")
 
         self.grid = grid_factory(grid_shape, compute_backend=compute_backend)
+        self._outlet_copy = None
         self._setup()
 
     # ------------------------------------------------------------------
@@ -162,18 +166,15 @@ class FlowPastSphereThermal3D:
 
     def define_thermal_boundary_indices(self):
         box = self.grid.bounding_box_indices()
-        box_no_edge = self.grid.bounding_box_indices(remove_edges=True)
 
         # Inlet and outlet take the FULL face (including its edges), and the adiabatic
-        # walls use remove_edges=True, so a wall never owns a node where the streamwise
+        # walls every other boundary node, so a wall never owns a node where the streamwise
         # direction is the one legitimately missing (see module docstring, rule 2).
         thermal_inlet = box["left"]
         thermal_outlet = box["right"]
-        thermal_walls = [
-            box_no_edge["bottom"][i] + box_no_edge["top"][i] + box_no_edge["front"][i] + box_no_edge["back"][i]
-            for i in range(self.thermal_velocity_set.d)
-        ]
-        thermal_walls = np.unique(np.array(thermal_walls), axis=-1).tolist()
+        walls = np.array([box["bottom"][i] + box["top"][i] + box["front"][i] + box["back"][i] for i in range(self.thermal_velocity_set.d)])
+        walls = walls[:, (walls[0] > 0) & (walls[0] < self.grid_shape[0] - 1)]
+        thermal_walls = np.unique(walls, axis=-1).tolist()
         return thermal_inlet, thermal_outlet, thermal_walls
 
     # ------------------------------------------------------------------
@@ -200,7 +201,7 @@ class FlowPastSphereThermal3D:
 
             return profile_jax
 
-        # On Warp the profile is a per-node function returning the normal velocity only
+        # On Warp and NEON the profile is a per-node function returning the normal velocity only
         wp_dtype = self.precision_policy.compute_precision.wp_dtype
         _H_y = wp_dtype(H_y)
         _H_z = wp_dtype(H_z)
@@ -279,8 +280,40 @@ class FlowPastSphereThermal3D:
         if self.compute_backend == ComputeBackend.WARP:
             wp.launch(copy_outlet_plane_warp, inputs=[u], dim=(u.shape[0], u.shape[2], u.shape[3]), device=u.device)
             return u
+        if self.compute_backend == ComputeBackend.NEON:
+            self._neon_outlet_copy(u).run(0)
+            return u
         u = jnp.asarray(u)
         return u.at[:, -1, :, :].set(u[:, -2, :, :])
+
+    def _neon_outlet_copy(self, u):
+        """Carbon kernel copying the plane x = nx - 2 of *u* onto x = nx - 1, built once per field."""
+        if self._outlet_copy is not None and self._outlet_copy[0] is u:
+            return self._outlet_copy[1]
+        import carbon
+
+        nx = self.grid_shape[0]
+        d = self.flow_velocity_set.d
+        store_dtype = self.precision_policy.store_precision.wp_dtype
+
+        @carbon.kernel(name="copy_outlet_plane")
+        def container(loader: carbon.Loader, u_field: Any):
+            loader.set_grid(u_field.get_grid())
+            u_in = loader.read_stencil(u_field)
+            u_out = loader.write(u_field)
+
+            @loader.compute
+            def copy_outlet_plane_cl(index: Any):
+                if carbon.ops.get_x(u_in.global_idx(index)) == nx - 1:
+                    upstream = carbon.ops.ngh_idx(wp.int8(-1), wp.int8(0), wp.int8(0))
+                    is_valid = wp.bool(False)
+                    for k in range(d):
+                        u_out.write(index, k, u_in.read_ngh(index, upstream, k, store_dtype(0), is_valid))
+
+        if self._outlet_copy is not None:
+            self._outlet_copy[1].delete()
+        self._outlet_copy = (u, container(u))
+        return self._outlet_copy[1]
 
     def drag_lift_coefficients(self):
         force = self.momentum_transfer(self.flow.f_0, self.flow.f_1, self.flow.bc_mask, self.flow.missing_mask)
@@ -297,6 +330,9 @@ class FlowPastSphereThermal3D:
         temperature = self.thermal.phi
         if self.compute_backend == ComputeBackend.WARP:
             return rho.numpy()[0], u.numpy(), temperature.numpy()[0]
+        if self.compute_backend == ComputeBackend.NEON:
+            wp.synchronize()
+            return rho.to_numpy()[0], u.to_numpy(), temperature.to_numpy()[0]
         return np.asarray(rho)[0], np.asarray(u), np.asarray(temperature)[0]
 
     def post_process(self, step):
@@ -327,7 +363,7 @@ class FlowPastSphereThermal3D:
 
 if __name__ == "__main__":
     grid_shape = (192, 64, 64)
-    compute_backend = ComputeBackend.JAX  # or ComputeBackend.WARP
+    compute_backend = ComputeBackend.JAX  # or ComputeBackend.WARP, ComputeBackend.NEON
     precision_policy = PrecisionPolicy.FP64FP64
 
     simulation = FlowPastSphereThermal3D(
