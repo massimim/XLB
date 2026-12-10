@@ -61,12 +61,12 @@ class IncompressibleNavierStokesStepper(Stepper):
     force_vector : array-like, optional
         External body force, either a uniform ``(d,)`` vector or a field of cardinality
         ``d`` (``(d, nx, ny[, nz])``). Giving it makes the collision a
-        :class:`~xlb.operator.collision.ForcedCollision`. On both backends the force can
+        :class:`~xlb.operator.collision.ForcedCollision`. On every backend the force can
         be overridden on every call (``force_vector`` argument of the stepper), which is
         how a force that depends on another field, such as Boussinesq buoyancy, is
         applied. On Warp a per-call force should be a Warp array of the field's shape,
-        e.g. the output of :class:`~xlb.operator.force.BoussinesqForce`, so that it never
-        leaves the device.
+        and on NEON a field of the stepper's grid, e.g. the output of
+        :class:`~xlb.operator.force.BoussinesqForce`, so that it never leaves the device.
     backend_config : dict
         Backend-specific options (e.g. Neon OCC configuration).
     """
@@ -101,6 +101,13 @@ class IncompressibleNavierStokesStepper(Stepper):
         self._warp_forced_kernel = None
         if force_vector is not None and self.compute_backend == ComputeBackend.WARP and not is_uniform_force(force_vector):
             self._warp_force_field = self._as_warp_force_field(force_vector)
+
+        # Same on NEON, where the forced skeletons are kept per set of fields passed in
+        self.sk = None
+        self._neon_force_field = None
+        self._neon_forced_skeletons = {}
+        if force_vector is not None and self.compute_backend == ComputeBackend.NEON and not is_uniform_force(force_vector):
+            self._neon_force_field = self._as_neon_force_field(force_vector)
 
         # Choose the implementation based on backend and streaming scheme
         self.streaming_scheme = streaming_scheme
@@ -774,11 +781,105 @@ class IncompressibleNavierStokesStepper(Stepper):
                 for l in range(q):
                     f_1_pn.write(index, l, store_dtype(_f_post_collision[l]))
 
+        _u_vec = wp.types.vector(length=self.velocity_set.d, dtype=self.compute_dtype)
+        d = self.velocity_set.d
+
+        @carbon.kernel(name="nse_stepper_forced")
+        def container_forced(
+            loader: carbon.Loader, f_0_fd: Any, f_1_fd: Any, bc_mask_fd: Any, missing_mask_fd: Any, force_fd: Any, omega: Any, timestep: int
+        ):
+            # Same step as container, with the velocity increment of each node read from force_fd.
+            stream_functional = self.stream.neon_functional
+            macroscopic_functional = self.macroscopic.neon_functional
+            equilibrium_functional = self.equilibrium.neon_functional
+            collision_functional_with_force = self.collision.neon_functional_with_force
+            recovers_aux = any(bc.needs_aux_recovery for bc in self.boundary_conditions)
+
+            loader.set_grid(bc_mask_fd.get_grid())
+            omega = loader.value(omega, dtype=self.compute_dtype)
+            timestep = loader.value(timestep)
+            f_0_pn = loader.read_stencil(f_0_fd)
+            f_0_out = loader.write(f_0_fd) if recovers_aux else None
+            bc_mask_pn = loader.read(bc_mask_fd)
+            missing_mask_pn = loader.read(missing_mask_fd)
+            force_pn = loader.read(force_fd)
+            f_1_pn = loader.write(f_1_fd)
+
+            @loader.compute
+            def nse_stepper_forced_cl(index: Any):
+                _boundary_id = bc_mask_pn.read(index, 0)
+                if _boundary_id == wp.uint8(BC_SOLID):
+                    return
+                # Apply streaming
+                _f_post_stream = stream_functional(f_0_pn, index)
+
+                _f0_thread, _missing_mask = neon_get_thread_data(f_0_pn, missing_mask_pn, index)
+                _f_post_collision = _f0_thread
+
+                # Apply post-streaming boundary conditions
+                _f_post_stream = apply_bc(index, timestep, _boundary_id, _missing_mask, f_0_pn, f_1_pn, _f_post_collision, _f_post_stream, True)
+
+                # Read the velocity increment of this node from the force field
+                _force = _u_vec()
+                for k in range(d):
+                    _force[k] = self.compute_dtype(force_pn.read(index, k))
+
+                _rho, _u = macroscopic_functional(_f_post_stream)
+                _feq = equilibrium_functional(_rho, _u)
+                _f_post_collision = collision_functional_with_force(_f_post_stream, _feq, omega, _force)
+
+                # Apply post-collision boundary conditions
+                _f_post_collision = apply_bc(index, timestep, _boundary_id, _missing_mask, f_0_pn, f_1_pn, _f_post_stream, _f_post_collision, False)
+
+                # Apply auxiliary recovery for boundary conditions (swapping)
+                if wp.static(recovers_aux):
+                    neon_apply_aux_recovery_bc(index, _boundary_id, _missing_mask, f_0_out, f_1_pn)
+
+                # Store the result in f_1
+                for l in range(q):
+                    f_1_pn.write(index, l, store_dtype(_f_post_collision[l]))
+
+        self._neon_forced_container = container_forced
+
         return None, container
 
+    def _as_neon_force_field(self, force_vector):
+        """Return *force_vector* as a Carbon force field of cardinality ``d`` on the grid.
+
+        A Carbon field is returned as is, so that a field updated in place on the device
+        (e.g. the output of :class:`~xlb.operator.force.BoussinesqForce`) is picked up
+        without a copy. A NumPy/JAX field of shape ``(d, nx, ny, nz)`` or a ``(d,)`` vector
+        is uploaded, which is slow if done every step.
+        """
+        if hasattr(force_vector, "get_grid"):
+            if force_vector.get_grid() is not self.grid.grid:
+                raise ValueError("The force field must be allocated on the stepper's grid")
+            return force_vector
+        return self.grid.field_from_numpy(np.asarray(force_vector, dtype=np.float64), dtype=self.precision_policy.store_precision)
+
     @Operator.register_backend(ComputeBackend.NEON)
-    def neon_launch(self, f_0, f_1, bc_mask, missing_mask, omega, timestep):
-        if timestep == 0:
+    def neon_launch(self, f_0, f_1, bc_mask, missing_mask, omega, timestep, force_vector=None):
+        """
+        Parameters
+        ----------
+        force_vector : carbon field, optional
+            Overrides the body force for this step only; requires the stepper to have been
+            constructed with ``force_vector``. Pass a field of cardinality ``d`` on the
+            stepper's grid, e.g. the output of :class:`~xlb.operator.force.BoussinesqForce`.
+            NumPy/JAX arrays are accepted too but are uploaded on every call.
+        """
+        if force_vector is not None:
+            if not isinstance(self.collision, ForcedCollision):
+                raise ValueError("A per-call force_vector requires the stepper to be constructed with force_vector")
+            force_field = self._as_neon_force_field(force_vector)
+        else:
+            force_field = self._neon_force_field
+
+        if force_field is not None:
+            self._neon_forced_launch(f_0, f_1, bc_mask, missing_mask, force_field, omega, timestep)
+            return f_0, f_1
+
+        if timestep == 0 or self.sk is None:
             self.prepare_skeleton(f_0, f_1, bc_mask, missing_mask, omega)
         kernel = self.sk_kernels[self.sk_iter]
         if omega != self.sk_omega:
@@ -789,6 +890,34 @@ class IncompressibleNavierStokesStepper(Stepper):
         self.sk[self.sk_iter].run()
         self.sk_iter = (self.sk_iter + 1) % 2
         return f_0, f_1
+
+    def _neon_forced_launch(self, f_0, f_1, bc_mask, missing_mask, force_field, omega, timestep):
+        """Run one forced step as a Carbon skeleton, built once per distinct set of fields.
+
+        The caller swaps ``f_0`` and ``f_1`` every step, so a run with one force field uses
+        two skeletons, one per direction of the swap.
+        """
+        import carbon
+
+        fields = (f_0, f_1, bc_mask, missing_mask, force_field)
+        key = tuple(id(f) for f in fields)
+        entry = self._neon_forced_skeletons.get(key)
+        if entry is None:
+            kernel = self._neon_forced_container(f_0, f_1, bc_mask, missing_mask, force_field, omega, timestep)
+            occ = self.backend_config.get("occ", carbon.SkeletonConfig.OCC.none())
+            skeleton = carbon.Skeleton(f_0.get_grid().system)
+            skeleton.sequence(name="nse_stepper_forced", kernels=[kernel], occ=occ)
+            # The fields are kept so that their ids stay unique while the skeleton exists
+            entry = {"fields": fields, "kernel": kernel, "skeleton": skeleton, "omega": omega}
+            self._neon_forced_skeletons[key] = entry
+        if entry["omega"] != omega:
+            entry["kernel"].set(omega=omega)
+            entry["omega"] = omega
+        entry["kernel"].set(timestep=timestep)
+        entry["skeleton"].run()
+        # Keep the parity of the unforced skeletons in step if both are used in one run
+        if self.sk is not None:
+            self.sk_iter = (self.sk_iter + 1) % 2
 
     def prepare_skeleton(self, f_0, f_1, bc_mask, missing_mask, omega):
         """Build the Carbon odd/even skeletons for double-buffered time stepping."""
