@@ -67,3 +67,8 @@ class ThermalStepper(ScalarTransportStepper):
     def warp_implementation(self, g_0, g_1, u, source, bc_mask, missing_mask, omega, timestep):
         self._launch_warp(g_0, g_1, u, source, None, None, bc_mask, missing_mask, omega, timestep)
         return g_0, g_1
+
+    @Operator.register_backend(ComputeBackend.NEON)
+    def neon_implementation(self, g_0, g_1, u, source, bc_mask, missing_mask, omega, timestep):
+        self._launch_neon(g_0, g_1, u, source, None, None, bc_mask, missing_mask, omega, timestep)
+        return g_0, g_1

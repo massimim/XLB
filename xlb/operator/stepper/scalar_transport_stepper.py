@@ -9,8 +9,8 @@ populations on a single-resolution grid. The scalar obeys
 with an advecting velocity ``u``, a diffusivity ``D`` set by the relaxation rate, an optional
 linear reaction coefficient ``R`` and an external source ``Q``, all given per node. This covers
 the heat equation (``u = 0``), passive scalar advection-diffusion, volumetric heating, and
-first-order decay or production. Supports pull streaming on JAX and a pull-only fused kernel on
-Warp.
+first-order decay or production. Supports pull streaming on JAX, a pull-only fused kernel on
+Warp and a pull-only fused Carbon kernel on NEON (3D only).
 """
 
 from functools import partial
@@ -98,11 +98,15 @@ class ScalarTransportStepper(Stepper):
         g_0, g_1, phi = stepper(g_0, g_1, u, source, bc_mask, missing_mask, omega, timestep,
                                 reaction=None, phi=None)
 
-    On Warp *phi* is an output field of cardinality 1 written in place (one is allocated by
-    :meth:`prepare_aux_fields`); on JAX it is returned as a new array.
+    On Warp and NEON *phi* is an output field of cardinality 1 written in place (one is
+    allocated by :meth:`prepare_aux_fields`); on JAX it is returned as a new array. NEON runs
+    each step as a Carbon skeleton and keeps one per distinct set of fields passed in, so the
+    fields of a run should be allocated once and reused, as :class:`~xlb.multiphysics.ScalarModule`
+    does. Out-of-domain pulls read 0 on NEON instead of wrapping periodically, so every
+    domain face needs a boundary condition there.
     """
 
-    # Subclasses that keep the historical two-output call skip the store of phi on Warp
+    # Subclasses that keep the historical two-output call skip the store of phi on Warp and NEON
     _stores_phi = True
 
     def __init__(
@@ -128,6 +132,8 @@ class ScalarTransportStepper(Stepper):
         velocity_set = velocity_set or DefaultConfig.velocity_set
         precision_policy = DefaultConfig.default_precision_policy
         compute_backend = DefaultConfig.default_backend
+        if compute_backend == ComputeBackend.NEON and velocity_set.d == 2:
+            raise NotImplementedError("Scalar transport on the NEON backend is 3D only (Carbon has no 5-component fields for D2Q5)")
 
         # Boundary conditions are constructed before the stepper, so they default to
         # DefaultConfig.velocity_set, which is the *flow* stencil whenever two solvers are
@@ -147,6 +153,7 @@ class ScalarTransportStepper(Stepper):
         self.zero_moment = ZeroMoment(velocity_set, precision_policy, compute_backend)
 
         self._phi_out = None
+        self._neon_skeletons = {}
         Operator.__init__(self, velocity_set, precision_policy, compute_backend)
 
     def prepare_fields(self, phi_init=0.0):
@@ -155,8 +162,8 @@ class ScalarTransportStepper(Stepper):
         Args:
             phi_init: Initial scalar value. Either a scalar (uniform initialization) or a
                       field of cardinality 1 holding the initial scalar distribution. On
-                      Warp, a NumPy or JAX array of shape ``(1, nx, ny[, nz])`` is accepted
-                      too and copied to the device.
+                      Warp and NEON, a NumPy or JAX array of shape ``(1, nx, ny[, nz])`` is
+                      accepted too and copied to the device.
 
         Returns:
             Tuple of (g_0, g_1, bc_mask, missing_mask):
@@ -185,6 +192,8 @@ class ScalarTransportStepper(Stepper):
             g_1 = g_0.copy()
         if self.compute_backend == ComputeBackend.WARP:
             wp.copy(g_1, g_0)
+        if self.compute_backend == ComputeBackend.NEON:
+            g_1.copy_from_run(g_0, 0)
 
         return g_0, g_1, bc_mask, missing_mask
 
@@ -213,19 +222,26 @@ class ScalarTransportStepper(Stepper):
             phi = self.grid.create_field(cardinality=1, fill_value=float(phi_init), dtype=self.precision_policy.compute_precision)
         elif self.compute_backend == ComputeBackend.WARP and not isinstance(phi_init, wp.array):
             # Accept NumPy/JAX fields of shape (1, nx, ny[, nz]) on Warp too, so the same
-            # initial condition can be used on both backends
+            # initial condition can be used on every backend
             phi = self.grid.create_field(cardinality=1, dtype=self.precision_policy.compute_precision)
             phi_np = np.asarray(phi_init, dtype=np.float64)
             if phi_np.shape == phi.shape[:-1]:
                 phi_np = phi_np[..., np.newaxis]
             assert phi_np.shape == phi.shape, f"phi_init has shape {np.shape(phi_init)}, expected {phi.shape} or {phi.shape[:-1]}"
             phi = wp.array(np.ascontiguousarray(phi_np), dtype=self.compute_dtype, device=phi.device)
+        elif self.compute_backend == ComputeBackend.NEON and not hasattr(phi_init, "get_grid"):
+            # NumPy/JAX fields of shape (1, nx, ny, nz) are uploaded to a Carbon field
+            phi = self.grid.field_from_numpy(phi_init, dtype=self.precision_policy.compute_precision)
         else:
             phi = phi_init
         u = self.grid.create_field(cardinality=self.velocity_set.d, fill_value=0.0, dtype=self.precision_policy.compute_precision)
 
         if self.compute_backend == ComputeBackend.JAX:
             g_0 = self.equilibrium(phi, u)
+        elif self.compute_backend == ComputeBackend.NEON:
+            # A one-off launch on temporaries, so it bypasses the operator's kernel cache
+            with self.equilibrium.neon_container(phi, u, g_0) as kernel:
+                kernel.run(0)
         else:
             g_0 = self.equilibrium(phi, u, g_0)
 
@@ -482,4 +498,185 @@ class ScalarTransportStepper(Stepper):
                 self._phi_out = self.grid.create_field(cardinality=1, dtype=self.precision_policy.store_precision)
             phi = self._phi_out
         self._launch_warp(g_0, g_1, u, source, reaction, phi, bc_mask, missing_mask, omega, timestep)
+        return g_0, g_1, phi
+
+    def _construct_neon(self):
+        # NEON is the public backend name; Carbon is the implementation underneath.
+        import carbon
+
+        # Set local constants
+        _dtype = self.compute_dtype
+        _store_dtype = self.store_dtype
+        _g_vec = wp.types.vector(length=self.velocity_set.q, dtype=_dtype)
+        _missing_mask_vec = wp.types.vector(length=self.velocity_set.q, dtype=wp.uint8)
+        _u_vec = wp.types.vector(length=self.velocity_set.d, dtype=_dtype)
+        _half = _dtype(0.5)
+        _one = _dtype(1.0)
+        _q = self.velocity_set.q
+        _d = self.velocity_set.d
+        _has_reaction = self.has_reaction
+        _is_trt = self.collision_type == "TRT"
+        _stores_phi = self._stores_phi
+
+        @wp.func
+        def apply_bc(
+            index: Any,
+            timestep: Any,
+            _boundary_id: Any,
+            _missing_mask: Any,
+            g_0: Any,
+            g_1: Any,
+            g_pre: Any,
+            g_post: Any,
+            is_post_streaming: bool,
+        ):
+            g_result = g_post
+
+            # Unroll the loop over boundary conditions
+            for i in range(wp.static(len(self.boundary_conditions))):
+                if is_post_streaming:
+                    if wp.static(self.boundary_conditions[i].implementation_step == ImplementationStep.STREAMING):
+                        if _boundary_id == wp.static(self.boundary_conditions[i].id):
+                            g_result = wp.static(self.boundary_conditions[i].neon_functional)(index, timestep, _missing_mask, g_0, g_1, g_pre, g_post)
+                else:
+                    if wp.static(self.boundary_conditions[i].implementation_step == ImplementationStep.COLLISION):
+                        if _boundary_id == wp.static(self.boundary_conditions[i].id):
+                            g_result = wp.static(self.boundary_conditions[i].neon_functional)(index, timestep, _missing_mask, g_0, g_1, g_pre, g_post)
+            return g_result
+
+        @wp.func
+        def neon_get_thread_data(
+            g0_pn: Any,
+            missing_mask_pn: Any,
+            index: Any,
+        ):
+            # Read thread data for populations
+            _g0_thread = _g_vec()
+            _missing_mask = _missing_mask_vec()
+            for l in range(_q):
+                # q-sized vector of pre-streaming populations
+                _g0_thread[l] = _dtype(g0_pn.read(index, l))
+                _missing_mask[l] = missing_mask_pn.read(index, l)
+
+            return _g0_thread, _missing_mask
+
+        @carbon.kernel(name="scalar_transport_stepper")
+        def container(
+            loader: carbon.Loader,
+            g_0_fd: Any,
+            g_1_fd: Any,
+            u_fd: Any,
+            source_fd: Any,
+            reaction_fd: Any,
+            phi_fd: Any,
+            bc_mask_fd: Any,
+            missing_mask_fd: Any,
+            omega_plus: Any,
+            omega_minus: Any,
+            timestep: int,
+        ):
+            # The operators are attached before construction, but resolve them here like the NSE stepper does.
+            stream_functional = self.stream.neon_functional
+            zero_moment_functional = self.zero_moment.neon_functional
+            equilibrium_functional = self.equilibrium.neon_functional
+            collision_functional = self.collision.neon_functional
+
+            loader.set_grid(bc_mask_fd.get_grid())
+            # Runtime arguments: the launch updates them per step without recompiling.
+            omega_plus = loader.value(omega_plus, dtype=_dtype)
+            omega_minus = loader.value(omega_minus, dtype=_dtype)
+            timestep = loader.value(timestep)
+            g_0_pn = loader.read_stencil(g_0_fd)
+            g_1_pn = loader.write(g_1_fd)
+            u_pn = loader.read(u_fd)
+            source_pn = loader.read(source_fd)
+            # Optional fields only get a handle when the kernel uses them.
+            reaction_pn = loader.read(reaction_fd) if _has_reaction else None
+            phi_pn = loader.write(phi_fd) if _stores_phi else None
+            bc_mask_pn = loader.read(bc_mask_fd)
+            missing_mask_pn = loader.read(missing_mask_fd)
+
+            @loader.compute
+            def scalar_transport_stepper_cl(index: Any):
+                _boundary_id = bc_mask_pn.read(index, 0)
+                if _boundary_id == wp.uint8(BC_SOLID):
+                    return
+
+                # Apply streaming
+                _g_post_stream = stream_functional(g_0_pn, index)
+
+                _g0_thread, _missing_mask = neon_get_thread_data(g_0_pn, missing_mask_pn, index)
+
+                # Apply post-streaming boundary conditions
+                _g_post_stream = apply_bc(index, timestep, _boundary_id, _missing_mask, g_0_pn, g_1_pn, _g0_thread, _g_post_stream, True)
+
+                # Read the advecting velocity and the source
+                _u = _u_vec()
+                for d in range(_d):
+                    _u[d] = _dtype(u_pn.read(index, d))
+                _source = _dtype(source_pn.read(index, 0))
+
+                # phi = (m + Q / 2) / (1 - R / 2), S = R phi + Q
+                _m = zero_moment_functional(_g_post_stream)
+                _phi = _m + _half * _source
+                _total_source = _source
+                if wp.static(_has_reaction):
+                    _reaction = _dtype(reaction_pn.read(index, 0))
+                    _phi = (_m + _half * _source) / (_one - _half * _reaction)
+                    _total_source = _reaction * _phi + _source
+
+                # Relax towards the equilibrium of the bare moment and add the full source
+                _geq = equilibrium_functional(_m, _u)
+                _g_post_collision = _g_post_stream
+                if wp.static(_is_trt):
+                    _g_post_collision = collision_functional(_g_post_stream, _geq, omega_plus, omega_minus)
+                else:
+                    _g_post_collision = collision_functional(_g_post_stream, _geq, omega_minus)
+                _g_post_collision = _g_post_collision + equilibrium_functional(_total_source, _u)
+
+                # Apply post-collision boundary conditions
+                _g_post_collision = apply_bc(index, timestep, _boundary_id, _missing_mask, g_0_pn, g_1_pn, _g_post_stream, _g_post_collision, False)
+
+                # Store the result in g_1 and the macroscopic scalar in phi
+                for l in range(_q):
+                    g_1_pn.write(index, l, _store_dtype(_g_post_collision[l]))
+                if wp.static(_stores_phi):
+                    phi_pn.write(index, 0, _store_dtype(_phi))
+
+        return None, container
+
+    def _launch_neon(self, g_0, g_1, u, source, reaction, phi, bc_mask, missing_mask, omega, timestep):
+        """Run one step as a Carbon skeleton, built once per distinct set of fields.
+
+        Callers swap ``g_0`` and ``g_1`` every step, so a run uses two skeletons, one per
+        direction of the swap, like the odd/even pair of the NSE stepper.
+        """
+        import carbon
+
+        omega_plus, omega_minus = (float(w) for w in self.relaxation_rates(omega))
+        fields = (g_0, g_1, u, source, reaction, phi, bc_mask, missing_mask)
+        key = tuple(id(f) for f in fields)
+        entry = self._neon_skeletons.get(key)
+        if entry is None:
+            kernel = self.neon_container(g_0, g_1, u, source, reaction, phi, bc_mask, missing_mask, omega_plus, omega_minus, timestep)
+            skeleton = carbon.Skeleton(bc_mask.get_grid().system)
+            occ = self.grid.config.get("skeleton_config", carbon.SkeletonConfig.OCC.none())
+            skeleton.sequence(name="scalar_transport_stepper", kernels=[kernel], occ=occ)
+            # The fields are kept so that their ids stay unique while the skeleton exists
+            entry = {"fields": fields, "kernel": kernel, "skeleton": skeleton, "omega": (omega_plus, omega_minus)}
+            self._neon_skeletons[key] = entry
+        if entry["omega"] != (omega_plus, omega_minus):
+            entry["kernel"].set(omega_plus=omega_plus, omega_minus=omega_minus)
+            entry["omega"] = (omega_plus, omega_minus)
+        entry["kernel"].set(timestep=int(timestep))
+        entry["skeleton"].run()
+
+    @Operator.register_backend(ComputeBackend.NEON)
+    def neon_implementation(self, g_0, g_1, u, source, bc_mask, missing_mask, omega, timestep, reaction=None, phi=None):
+        self._check_reaction(reaction)
+        if phi is None:
+            if self._phi_out is None:
+                self._phi_out = self.grid.create_field(cardinality=1, dtype=self.precision_policy.store_precision)
+            phi = self._phi_out
+        self._launch_neon(g_0, g_1, u, source, reaction, phi, bc_mask, missing_mask, omega, timestep)
         return g_0, g_1, phi
