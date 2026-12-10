@@ -2,6 +2,8 @@
 Time integration of coupled physics modules.
 """
 
+from xlb.compute_backend import ComputeBackend
+
 
 class CoupledSolver:
     """Advance a set of physics modules and the couplings between them.
@@ -40,6 +42,8 @@ class CoupledSolver:
         for module in self.modules[1:]:
             if tuple(module.grid.shape) != tuple(self.modules[0].grid.shape):
                 raise ValueError(f"Module {module.name!r} lives on a grid of a different shape")
+            if module.compute_backend == ComputeBackend.NEON and module.grid is not self.modules[0].grid:
+                raise ValueError(f"On NEON, module {module.name!r} must share the grid object of the other modules")
         for coupling in self.couplings:
             for module in (coupling.source, coupling.target):
                 if not any(module is m for m in self.modules):

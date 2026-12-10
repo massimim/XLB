@@ -25,6 +25,8 @@ class Coupling:
             raise ValueError(f"Modules {source.name!r} and {target.name!r} live on grids of different shapes")
         if source.compute_backend != target.compute_backend:
             raise ValueError(f"Modules {source.name!r} and {target.name!r} use different compute backends")
+        if source.compute_backend == ComputeBackend.NEON and source.grid is not target.grid:
+            raise ValueError(f"On NEON, modules {source.name!r} and {target.name!r} must share one grid object")
         self.source = source
         self.target = target
 
@@ -54,8 +56,8 @@ class AdvectionCoupling(Coupling):
     """The flow velocity advects a scalar.
 
     The physical velocity of the last flow step (force-corrected, see
-    :meth:`FlowModule.macroscopic`) becomes the advecting velocity of the scalar. On Warp it is
-    recovered straight into the scalar's ``u`` field.
+    :meth:`FlowModule.macroscopic`) becomes the advecting velocity of the scalar. On Warp and
+    NEON it is recovered straight into the scalar's ``u`` field.
 
     Parameters
     ----------
@@ -63,8 +65,8 @@ class AdvectionCoupling(Coupling):
     scalar : ScalarModule
     transform : callable, optional
         Function ``u -> u`` applied to the velocity before it is handed to the scalar, e.g. to
-        repair the velocity on an outflow face. On Warp it must work in place and return its
-        argument.
+        repair the velocity on an outflow face. On Warp and NEON it must work in place and
+        return its argument.
     """
 
     def __init__(self, flow, scalar, transform=None):
@@ -76,7 +78,7 @@ class AdvectionCoupling(Coupling):
         self.transform = transform
 
     def apply(self, timestep):
-        if self.source.compute_backend == ComputeBackend.WARP:
+        if self.source.compute_backend in (ComputeBackend.WARP, ComputeBackend.NEON):
             _, u = self.source.macroscopic(u=self.target.u)
         else:
             _, u = self.source.macroscopic()
@@ -134,7 +136,7 @@ class BoussinesqCoupling(Coupling):
         return self.force.reference_value
 
     def apply(self, timestep):
-        if self.target.compute_backend == ComputeBackend.WARP:
+        if self.target.compute_backend in (ComputeBackend.WARP, ComputeBackend.NEON):
             self.target.force = self.force(self.source.phi, self.target.force_buffer())
         else:
             self.target.force = self.force(self.source.phi)

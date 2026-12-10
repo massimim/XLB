@@ -7,8 +7,9 @@ an existing stepper, which it calls unchanged. Couplings (:mod:`xlb.multiphysics
 read the outputs of one module and write the inputs of another, and a
 :class:`~xlb.multiphysics.CoupledSolver` decides the order.
 
-On Warp every field is allocated once and updated in place, so a coupled step never leaves
-the device; on JAX the fields are replaced by new arrays at every step.
+On Warp and NEON every field is allocated once and updated in place, so a coupled step never
+leaves the device; on JAX the fields are replaced by new arrays at every step. NEON is 3D only
+and needs all modules on the same grid object, since Carbon fields are tied to their grid.
 """
 
 import numpy as np
@@ -102,6 +103,11 @@ class FlowModule(PhysicsModule):
 
     def _as_force_field(self, force_vector):
         """The force given at construction, as something ForceCorrectedVelocity accepts."""
+        if self.compute_backend == ComputeBackend.NEON:
+            # A field force is already on the device in the stepper; a uniform one is broadcast
+            if self.stepper._neon_force_field is not None:
+                return self.stepper._neon_force_field
+            return self.grid.field_from_numpy(np.asarray(force_vector, dtype=np.float64), dtype=self.precision_policy.store_precision)
         if self.compute_backend != ComputeBackend.WARP or isinstance(force_vector, wp.array):
             return force_vector
         field = self._create_field(self.velocity_set.d)
@@ -113,7 +119,7 @@ class FlowModule(PhysicsModule):
         return wp.array(np.ascontiguousarray(force), dtype=self.stepper.store_dtype, device=field.device)
 
     def force_buffer(self):
-        """Writable Warp field for the force of the next step.
+        """Writable Warp or NEON field for the force of the next step.
 
         It is never the field of the last step, so ``applied_force`` stays valid until the next
         step; two buffers alternate.
@@ -137,17 +143,21 @@ class FlowModule(PhysicsModule):
     def macroscopic(self, rho=None, u=None):
         """Density and physical velocity of the last step.
 
-        On Warp the results are written into *rho* and *u* (internal fields if not given),
-        which lets a coupling recover the velocity straight into another module's input.
+        On Warp and NEON the results are written into *rho* and *u* (internal fields if not
+        given), which lets a coupling recover the velocity straight into another module's input.
         """
-        if self.compute_backend == ComputeBackend.WARP:
+        if self.compute_backend in (ComputeBackend.WARP, ComputeBackend.NEON):
             if rho is None:
                 self._rho = self._create_field(1) if self._rho is None else self._rho
                 rho = self._rho
             if u is None:
                 self._u = self._create_field(self.velocity_set.d) if self._u is None else self._u
                 u = self._u
-            rho, u = self._macroscopic(self.f_0, rho, u)
+            if self.compute_backend == ComputeBackend.NEON:
+                # Called every step, so reuse the kernel per (f, rho, u) instead of rebuilding it
+                self._macroscopic._neon_kernel(self.f_0, rho, u).run(0)
+            else:
+                rho, u = self._macroscopic(self.f_0, rho, u)
         else:
             rho, u = self._macroscopic(self.f_0)
         if self.forced:
@@ -188,6 +198,9 @@ class ScalarModule(PhysicsModule):
         zero_moment = ZeroMoment(self.velocity_set, self.precision_policy, self.compute_backend)
         if self.compute_backend == ComputeBackend.WARP:
             self.phi = zero_moment(self.g_0, self.phi)
+        elif self.compute_backend == ComputeBackend.NEON:
+            with zero_moment.neon_container(self.g_0, self.phi) as kernel:
+                kernel.run(0)
         else:
             self.phi = self.precision_policy.cast_to_store_jax(zero_moment(self.g_0))
 
