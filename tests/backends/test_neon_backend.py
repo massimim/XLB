@@ -1,21 +1,20 @@
 """
-Smoke coverage for the Neon compute backend.
+Smoke coverage for the NEON compute backend.
 
-The rest of the suite only exercises the JAX and WARP backends, and
-``tests/install/flow_past_sphere_3d_test.py`` skips Neon because the sphere's
-``HalfwayBounceBackBC`` has no Neon implementation. These tests cover the parts
-of the Neon path that need no boundary condition: ``neon.init()`` registering
-XLB's custom Warp types for NVRTC, grid and field allocation, the device-side
-fill and host read-back, and operator kernel construction.
+NEON is XLB's public name for the multi-GPU backend implemented on Carbon. These tests cover
+the parts of the NEON path that need no boundary condition: ``xlb.init`` starting the Carbon
+runtime, grid and field allocation, the device-side fill and host read-back, the upload of a
+host array, and operator kernel construction. The thermal and multiphysics features are
+compared against Warp in ``tests/thermal/test_thermal_neon.py``.
 
-Skipped when ``neon`` is missing (an env built with the ``[warp]`` extra rather
-than ``[neon]``) or when no CUDA device is available.
+Skipped when ``carbon`` is not importable or when no CUDA device is available.
 """
 
 import pytest
 
-neon = pytest.importorskip("neon", reason="neon_gpu is not installed; install XLB with the [neon] extra")
+carbon = pytest.importorskip("carbon", reason="carbon is not importable; build it and put carbon/py on PYTHONPATH")
 
+import numpy as np  # noqa: E402
 import warp as wp  # noqa: E402
 
 import xlb  # noqa: E402
@@ -30,14 +29,10 @@ FILL_VALUE = 2.5
 
 @pytest.fixture(scope="module", autouse=True)
 def neon_env():
-    """Initialize XLB on the Neon backend once for the module.
-
-    ``xlb.init`` calls ``neon.init()``, which must run before any kernel using
-    Neon's custom types is built, so every test here shares one initialization.
-    """
+    """Initialize XLB on the NEON backend once for the module."""
     wp.init()
     if wp.get_cuda_device_count() == 0:
-        pytest.skip("the Neon backend requires a CUDA device")
+        pytest.skip("the NEON backend requires a CUDA device")
 
     precision_policy = PrecisionPolicy.FP32FP32
     xlb.init(
@@ -49,13 +44,13 @@ def neon_env():
 
 def test_neon_grid_shape():
     grid = grid_factory(GRID_SHAPE, compute_backend=ComputeBackend.NEON)
-    assert grid.shape == GRID_SHAPE, "Neon grid shape is incorrect"
+    assert grid.shape == GRID_SHAPE, "NEON grid shape is incorrect"
 
 
 def test_neon_field_cardinality():
     grid = grid_factory(GRID_SHAPE, compute_backend=ComputeBackend.NEON)
     f = grid.create_field(cardinality=CARDINALITY)
-    assert f.cardinality == CARDINALITY, "Neon field cardinality is incorrect"
+    assert f.components == CARDINALITY, "NEON field cardinality is incorrect"
 
 
 def test_neon_field_fill_value():
@@ -65,17 +60,23 @@ def test_neon_field_fill_value():
     """
     grid = grid_factory(GRID_SHAPE, compute_backend=ComputeBackend.NEON)
     f = grid.create_field(cardinality=CARDINALITY, fill_value=FILL_VALUE)
-    f.update_host(0)
+    values = f.to_numpy()
+    assert values.shape == (CARDINALITY, *GRID_SHAPE)
+    np.testing.assert_array_equal(values, FILL_VALUE)
 
-    for idx in (neon.Index_3d(0, 0, 0), neon.Index_3d(1, 2, 3), neon.Index_3d(*(d - 1 for d in GRID_SHAPE))):
-        for card in (0, CARDINALITY // 2, CARDINALITY - 1):
-            assert f.read(idx, card) == pytest.approx(FILL_VALUE), "Neon field not initialized with fill_value"
+
+def test_neon_field_from_numpy():
+    grid = grid_factory(GRID_SHAPE, compute_backend=ComputeBackend.NEON)
+    array = np.random.default_rng(0).random((3, *GRID_SHAPE)).astype(np.float32)
+    np.testing.assert_array_equal(grid.field_from_numpy(array).to_numpy(), array)
+    broadcast = grid.field_from_numpy(np.array([1.0, 2.0, 3.0])).to_numpy()
+    np.testing.assert_array_equal(broadcast[:, 4, 5, 6], [1.0, 2.0, 3.0])
 
 
 def test_neon_operator_kernel_construction():
-    """Operators must produce a Neon functional and container, not Warp ones."""
+    """Operators must produce a NEON functional and container, not Warp ones."""
     from xlb.operator.equilibrium import QuadraticEquilibrium
 
     op = QuadraticEquilibrium(compute_backend=ComputeBackend.NEON)
-    assert op.neon_functional is not None, "Neon functional was not constructed"
-    assert op.neon_container is not None, "Neon container was not constructed"
+    assert op.neon_functional is not None, "NEON functional was not constructed"
+    assert op.neon_container is not None, "NEON container was not constructed"

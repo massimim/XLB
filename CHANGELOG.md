@@ -6,7 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
-- _No changes yet_  <!-- Placeholder for future changes -->
+
+### Added
+- Scalar transport (advection-diffusion-reaction), the thermal stepper and the multiphysics coupling layer (`xlb.multiphysics`), merged from Autodesk `dev/thermal`
+- NEON (Carbon) backend for the thermal features in 3D: `ScalarTransportStepper` and `ThermalStepper` as fused Carbon skeletons, the forced Navier-Stokes step with a per-node force field, the scalar boundary conditions, `LinearEquilibrium`, `ZeroMoment`, `BoussinesqForce`, `ForceCorrectedVelocity` and the coupled solver
+- `NeonGrid.field_from_numpy` to upload a host array (or broadcast a vector) into a Carbon field
+- NEON-versus-Warp tests of the thermal and multiphysics features, including a two-GPU variant
+
+### Changed
+- `examples/thermal/flow_past_sphere_thermal_3d.py` runs on NEON and gives its adiabatic walls the streamwise domain edges, which previously had no boundary condition
+- `tests/backends/test_neon_backend.py` targets Carbon instead of the retired `neon` package
 
 ## [0.3.2] - 2026-11-10
 
